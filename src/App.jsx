@@ -352,4 +352,136 @@ export default function App() {
             </select>
             {devices.map((d, i) => (
               <button key={d.id} type="button" onClick={() => { setActiveId(d.id); armed.current = true; lastSig.current = ""; }} style={{ padding: "6px 10px", borderRadius: 999, border: "1px solid #4b5563", background: d.id === dev?.id ? "#2563eb" : "#1e293b", color: "#fff", fontSize: 12, cursor: "pointer" }}>
-    
+                #{i + 1} {d.name}
+              </button>
+            ))}
+          </div>
+        </header>
+
+        {dev && (
+          <section style={card}>
+            <h3 style={{ margin: "0 0 8px", fontSize: 16 }}>Scale / Client Settings</h3>
+            <div style={{ display: "grid", gap: 8 }}>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <input type="text" value={dev.name} onChange={(e) => patchDev({ name: e.target.value })} style={{ ...inp, flex: 1, minWidth: 150 }} />
+                <select value={dev.mode} onChange={(e) => patchDev({ mode: e.target.value })} style={inp}>
+                  <option value="ws">WebSocket Bridge</option>
+                  <option value="sim">Simulator</option>
+                  <option value="manual">Manual Keypad</option>
+                </select>
+              </div>
+              {dev.mode === "ws" && <input type="text" value={dev.wsUrl || ""} onChange={(e) => patchDev({ wsUrl: e.target.value })} style={inp} />}
+              {dev.mode === "manual" && <div style={{ display: "flex", gap: 8, alignItems: "center" }}><input type="number" step="any" value={dev.manualGross} onChange={(e) => patchDev({ manualGross: e.target.value })} style={{ ...inp, flex: 1 }} /><label style={{ fontSize: 13 }}><input type="checkbox" checked={Boolean(dev.manualStable)} onChange={(e) => patchDev({ manualStable: e.target.checked })} /> Stable</label></div>}
+              {dev.mode === "sim" && <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}><label style={{ fontSize: 13 }}>Sim Base: <input type="number" step="any" value={dev.simBase} onChange={(e) => patchDev({ simBase: numOrNull(e.target.value) ?? 0 })} style={{ ...inp, width: 90, padding: 6 }} /></label><button type="button" style={sub} onClick={() => patchDev({ simBase: 0 })}>Zero (0 kg)</button></div>}
+            </div>
+            <form onSubmit={(e) => { e.preventDefault(); const d = { id: uid("scale"), name: newName.trim() || `scale #${devices.length + 1}`, mode: newMode, wsUrl: newWs.trim() || BRIDGE_URL, manualGross: "0", manualStable: true, simBase: 25, simJitter: 0.03 }; setDevices((p) => [...p, d]); setActiveId(d.id); setNewName(""); }} style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 12, paddingTop: 10, borderTop: `1px solid ${t.border}` }}>
+              <input type="text" placeholder="New client name" value={newName} onChange={(e) => setNewName(e.target.value)} style={{ ...inp, flex: 1, minWidth: 120 }} />
+              <select value={newMode} onChange={(e) => setNewMode(e.target.value)} style={inp}><option value="ws">WS</option><option value="sim">Sim</option><option value="manual">Manual</option></select>
+              {newMode === "ws" && <input type="text" value={newWs} onChange={(e) => setNewWs(e.target.value)} style={{ ...inp, flex: 1, minWidth: 140 }} />}
+              <button type="submit" style={sub}>+ Add</button>
+            </form>
+          </section>
+        )}
+
+        <section style={card}>
+          <h3 style={{ margin: "0 0 8px", fontSize: 16 }}>First / Container Weight (Tare)</h3>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <input type="number" step="any" placeholder="Container kg" value={firstDraft} onChange={(e) => { setFirstDraft(e.target.value); setFirstW(e.target.value); }} style={{ ...inp, width: 140 }} />
+            <button type="button" style={sub} disabled={liveW === null} onClick={() => setFirstW(Number(liveW.toFixed(4)))}>Use Current ({liveW ?? "--"} kg)</button>
+            <button type="button" style={sub} disabled={firstW === null} onClick={() => setFirstW(null)}>Clear</button>
+          </div>
+        </section>
+
+        <section style={card}>
+          <h3 style={{ margin: "0 0 8px", fontSize: 16 }}>Two-Step Weighment (First → Gross)</h3>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
+            <input type="text" placeholder="Truck / Tote ID" value={tktLabel} onChange={(e) => setTktLabel(e.target.value)} style={{ ...inp, flex: 1, minWidth: 130 }} />
+            <button type="button" style={sub} disabled={liveW === null} onClick={() => { startTkt({ grossReading: liveW, raw, label: tktLabel }); setTktLabel(""); }}>Step 1: First ({liveW ?? "--"} kg)</button>
+          </div>
+          {actTkt ? (
+            <div style={{ background: dark ? "#172554" : "#eff6ff", padding: 10, borderRadius: 8, border: `1px solid ${dark ? "#1d4ed8" : "#bfdbfe"}` }}>
+              <div style={{ fontSize: 14, fontWeight: 700 }}>Open: {actTkt.label} • First: {actTkt.firstWeight} kg</div>
+              <div style={{ fontSize: 13, margin: "4px 0 8px" }}>Preview Net: <strong>{calcNet(liveW, actTkt.firstWeight) ?? "--"} kg</strong></div>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <button type="button" style={btn} disabled={liveW === null} onClick={() => finishTkt({ ticketId: actTkt.id, grossReading: liveW, raw })}>Step 2: Save Gross & Net</button>
+                <button type="button" style={sub} onClick={() => setTickets((p) => p.filter((x) => x.id !== actTkt.id))}>Cancel</button>
+              </div>
+            </div>
+          ) : <div style={{ fontSize: 13, color: t.muted }}>No open first-weight tickets.</div>}
+        </section>
+
+        <section style={card}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+            <h3 style={{ margin: 0, fontSize: 16 }}>AI Co-Worker</h3>
+            <label style={{ fontSize: 14, fontWeight: 600 }}><input type="checkbox" checked={cwOn} onChange={(e) => setCwOn(e.target.checked)} /> Enabled</label>
+          </div>
+          <div style={{ fontSize: 13, background: t.softBox, padding: 8, borderRadius: 8, marginBottom: 10 }}>{cwNote}</div>
+          {flagged && (
+            <div style={{ background: dark ? "#450a0a" : "#fef2f2", border: `1px solid ${dark ? "#991b1b" : "#fca5a5"}`, padding: 10, borderRadius: 8, marginBottom: 10 }}>
+              <div style={{ fontWeight: 700, color: dark ? "#fecaca" : "#991b1b", fontSize: 13 }}>Review Flag: {flagged.reason} ({flagged.netWeight} kg)</div>
+              <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+                <button type="button" style={{ ...btn, background: "#b91c1c", borderColor: "#b91c1c" }} onClick={() => { addRec({ ...flagged, source: "ai-coworker-approved", note: flagged.reason }); setFlagged(null); }}>Approve & Save</button>
+                <button type="button" style={sub} onClick={() => setFlagged(null)}>Dismiss</button>
+              </div>
+            </div>
+          )}
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, fontSize: 13 }}>
+            <label><input type="checkbox" checked={cwAuto} onChange={(e) => setCwAuto(e.target.checked)} /> Auto-save stable</label>
+            <label><input type="checkbox" checked={cwTwo} onChange={(e) => setCwTwo(e.target.checked)} /> Auto Two-Step</label>
+            <label><input type="checkbox" checked={cwNeg} onChange={(e) => setCwNeg(e.target.checked)} /> Flag negative net</label>
+            <label>Sound: <select value={cwSound} onChange={(e) => setCwSound(e.target.value)} style={{ ...inp, padding: 4 }}><option value="beep">Beep</option><option value="speak">Voice</option><option value="both">Both</option><option value="off">Off</option></select></label>
+            <label>Min Net: <input type="number" step="0.5" value={cwMinNet} onChange={(e) => setCwMinNet(numOrNull(e.target.value) ?? 0)} style={{ ...inp, width: 68, padding: 4 }} /></label>
+            <label>Min Added 2-Step: <input type="number" step="0.5" value={cwMinAdd} onChange={(e) => setCwMinAdd(numOrNull(e.target.value) ?? 0.1)} style={{ ...inp, width: 68, padding: 4 }} /></label>
+            <label style={{ gridColumn: "1 / -1" }}>Auto-Sync Every N: <input type="number" min="0" step="1" value={cwBatchN} onChange={(e) => setCwBatchN(Math.max(0, Math.floor(numOrNull(e.target.value) ?? 0)))} style={{ ...inp, width: 68, padding: 4 }} /></label>
+          </div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 10 }}>
+            <button type="button" style={sub} onClick={() => { armed.current = true; lastSig.current = ""; lastWarn.current = ""; setCwNote("Co-worker re-armed."); }}>Re-Arm Cycle</button>
+            {cwBatchN > 0 && <button type="button" style={sub} onClick={() => buf.current.length && pushBatch(buf.current.splice(0), "manual-flush")}>Flush Buffer ({buf.current.length}/{cwBatchN})</button>}
+          </div>
+        </section>
+
+        <section style={card}>
+          <h3 style={{ margin: "0 0 8px", fontSize: 16 }}>Sheets Sync & Offline Queue ({queue.length})</h3>
+          <input type="text" placeholder="https://script.google.com/macros/s/.../exec" value={syncUrl} onChange={(e) => setSyncUrl(e.target.value)} style={{ ...inp, width: "100%", boxSizing: "border-box", marginBottom: 8 }} />
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <button type="button" style={btn} disabled={!records.length} onClick={() => pushBatch(records.slice(0, 25), "send-recent")}>Send Latest ({Math.min(records.length, 25)})</button>
+            <button type="button" style={sub} disabled={flushing || !queue.length} onClick={flushQ}>{flushing ? "Retrying..." : `Retry Queue (${queue.length})`}</button>
+            <span style={{ fontSize: 12, color: t.muted }}>{syncMsg}</span>
+          </div>
+          {queue.map((b) => (
+            <div key={b.batchId} style={{ fontSize: 12, background: dark ? "#422006" : "#fffbeb", border: `1px solid ${dark ? "#a16207" : "#fcd34d"}`, padding: 8, borderRadius: 8, marginTop: 8 }}>
+              <strong>{b.batchId}</strong> • {b.records.length} rows • {b.lastError || "Pending"}
+              <button type="button" style={{ ...sub, padding: "4px 8px", fontSize: 11, marginLeft: 8 }} onClick={() => setQueue((p) => p.filter((x) => x.batchId !== b.batchId))}>Discard</button>
+            </div>
+          ))}
+        </section>
+
+        <section style={card}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
+            <h3 style={{ margin: 0, fontSize: 16 }}>Saved Records ({shown.length})</h3>
+            <div style={{ display: "flex", gap: 6 }}>
+              <select value={filterId} onChange={(e) => setFilterId(e.target.value)} style={{ ...inp, padding: 6, borderRadius: 6, fontSize: 12 }}>
+                <option value="ALL">All Scales</option>
+                {devices.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+              </select>
+              <button type="button" style={{ ...sub, padding: "6px 10px", fontSize: 12 }} onClick={exportCsv}>Export CSV</button>
+            </div>
+          </div>
+          {!shown.length ? <div style={{ fontSize: 13, color: t.muted }}>No records captured yet.</div> : (
+            <div style={{ display: "grid", gap: 6, maxHeight: 340, overflowY: "auto" }}>
+              {shown.map((r) => (
+                <div key={r.id} style={{ padding: 8, borderRadius: 8, background: t.rowBg, border: `1px solid ${t.border}`, fontSize: 13, display: "flex", justifyContent: "space-between", gap: 8 }}>
+                  <div>
+                    <strong>{r.netWeight} kg NET</strong> <span style={{ color: t.muted }}>(Gross {r.grossWeight} − First {r.firstWeight})</span>
+                    <div style={{ fontSize: 11, color: t.muted }}>{r.deviceName} {r.label ? `• ${r.label}` : ""} • {r.source} • {new Date(r.timestamp).toLocaleTimeString()}</div>
+                  </div>
+                  <button type="button" style={{ ...sub, padding: "4px 8px", fontSize: 11, height: "fit-content" }} onClick={() => setRecords((p) => p.filter((x) => x.id !== r.id))}>Del</button>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}
