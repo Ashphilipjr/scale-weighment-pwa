@@ -1,427 +1,319 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-const STORAGE_KEYS = {
-  devices: "scale_devices_v1",
-  activeDeviceId: "scale_active_device_v1",
-  records: "scale_records_v1",
-  openTickets: "scale_open_tickets_v1",
-  queue: "scale_drive_queue_v1",
-  firstWeights: "scale_first_weights_v1",
-  syncUrl: "scale_apps_script_url_v1",
+const K = {
+  dev: "scale_devices_v1",
+  act: "scale_active_device_v1",
+  rec: "scale_records_v1",
+  tkt: "scale_open_tickets_v1",
+  q: "scale_drive_queue_v1",
+  fw: "scale_first_weights_v1",
+  url: "scale_apps_script_url_v1",
 };
 
-const DEFAULT_DEVICES = [
+const DEFAULTS = [
   { id: "scale-1", name: "Yard Platform #1", mode: "sim", wsUrl: "ws://192.168.1.50:8080", manualGross: "", manualStable: true, simBase: 42.5, simJitter: 0.05 },
   { id: "scale-2", name: "Bin Scale #2", mode: "manual", wsUrl: "ws://192.168.1.51:8080", manualGross: "18.4", manualStable: true, simBase: 18.4, simJitter: 0.02 },
 ];
 
-function safeReadJson(key, fallback) {
+const readJ = (k, fb) => {
+  try { return JSON.parse(window.localStorage.getItem(k) || "null") ?? fb; } catch { return fb; }
+};
+const writeJ = (k, v) => {
+  try { window.localStorage.setItem(k, JSON.stringify(v)); } catch {}
+};
+const calcNet = (g, f) => {
+  if (g === null || g === undefined || Number.isNaN(Number(g))) return null;
+  const tare = f === null || f === undefined || Number.isNaN(Number(f)) ? 0 : Number(f);
+  return Number((Number(g) - tare).toFixed(4));
+};
+const uid = (p) => `${p}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+function beep(freq = 880, ms = 130, pulses = 1) {
   try {
-    const raw = window.localStorage.getItem(key);
-    return raw ? JSON.parse(raw) ?? fallback : fallback;
-  } catch {
-    return fallback;
-  }
-}
-
-function safeWriteJson(key, value) {
-  try {
-    window.localStorage.setItem(key, JSON.stringify(value));
-  } catch {}
-}
-
-function computeNet(gross, first) {
-  if (gross === null || gross === undefined || Number.isNaN(Number(gross))) return null;
-  const f = first === null || first === undefined || Number.isNaN(Number(first)) ? 0 : Number(first);
-  return Number((Number(gross) - f).toFixed(4));
-}
-
-function makeId(prefix = "id") {
-  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-}
-
-function playTone({ freq = 880, ms = 140, gainLevel = 0.14, type = "sine", pulses = 1, gapMs = 110 }) {
-  try {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) return;
-    if (!playTone._ctx) playTone._ctx = new AudioCtx();
-    const ctx = playTone._ctx;
-    if (ctx.state === "suspended") ctx.resume().catch(() => {});
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    if (!beep.ctx) beep.ctx = new AC();
+    if (beep.ctx.state === "suspended") beep.ctx.resume().catch(() => {});
     for (let i = 0; i < pulses; i++) {
-      const start = ctx.currentTime + (i * (ms + gapMs)) / 1000;
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = type;
-      osc.frequency.setValueAtTime(freq, start);
-      gain.gain.setValueAtTime(0.0001, start);
-      gain.gain.exponentialRampToValueAtTime(gainLevel, start + 0.015);
-      gain.gain.exponentialRampToValueAtTime(0.0001, start + ms / 1000);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(start);
-      osc.stop(start + ms / 1000 + 0.02);
+      const t = beep.ctx.currentTime + (i * (ms + 110)) / 1000;
+      const o = beep.ctx.createOscillator();
+      const g = beep.ctx.createGain();
+      o.frequency.setValueAtTime(freq, t);
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(0.14, t + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + ms / 1000);
+      o.connect(g); g.connect(beep.ctx.destination);
+      o.start(t); o.stop(t + ms / 1000 + 0.02);
     }
   } catch {}
 }
 
-function speakText(text) {
+function speak(txt) {
   try {
     if (!("speechSynthesis" in window)) return;
     window.speechSynthesis.cancel();
-    const utter = new SpeechSynthesisUtterance(text);
-    utter.rate = 1.05;
-    window.speechSynthesis.speak(utter);
+    const u = new SpeechSynthesisUtterance(txt);
+    u.rate = 1.05;
+    window.speechSynthesis.speak(u);
   } catch {}
 }
 
-async function postBatchToAppsScript(url, batchPayload) {
-  if (!url || !url.trim()) throw new Error("Apps Script Web App URL is not set");
-  const res = await fetch(url.trim(), {
-    method: "POST",
-    headers: { "Content-Type": "text/plain;charset=utf-8" },
-    body: JSON.stringify(batchPayload),
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const text = await res.text();
-  try {
-    const json = JSON.parse(text);
-    if (json && json.ok === false) throw new Error(json.error || "Apps Script rejected batch");
-  } catch (err) {
-    if (!(err instanceof SyntaxError)) throw err;
-  }
-  return { ok: true };
+async function sendBatch(url, payload) {
+  if (!url || !url.trim()) throw new Error("Apps Script URL missing");
+  const r = await fetch(url.trim(), { method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: JSON.stringify(payload) });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  const txt = await r.text();
+  try { const j = JSON.parse(txt); if (j && j.ok === false) throw new Error(j.error || "Rejected"); }
+  catch (e) { if (!(e instanceof SyntaxError)) throw e; }
 }
 
 export default function App() {
-  const [devices, setDevices] = useState(() => {
-    const saved = safeReadJson(STORAGE_KEYS.devices, null);
-    return Array.isArray(saved) && saved.length > 0 ? saved : DEFAULT_DEVICES;
-  });
-  const [activeDeviceId, setActiveDeviceId] = useState(() => safeReadJson(STORAGE_KEYS.activeDeviceId, null) || DEFAULT_DEVICES[0].id);
-  const [newDeviceName, setNewDeviceName] = useState("");
-  const [newDeviceMode, setNewDeviceMode] = useState("sim");
-  const [newDeviceWs, setNewDeviceWs] = useState("ws://192.168.1.52:8080");
-  const [telemetryByDevice, setTelemetryByDevice] = useState({});
-  const [simTick, setSimTick] = useState(0);
-  const [firstWeightsByDevice, setFirstWeightsByDevice] = useState(() => safeReadJson(STORAGE_KEYS.firstWeights, {}));
-  const [firstWeightDraft, setFirstWeightDraft] = useState("");
-  const [openTickets, setOpenTickets] = useState(() => safeReadJson(STORAGE_KEYS.openTickets, []));
-  const [activeTicketId, setActiveTicketId] = useState(null);
-  const [ticketLabelInput, setTicketLabelInput] = useState("");
-  const [records, setRecords] = useState(() => safeReadJson(STORAGE_KEYS.records, []));
-  const [filterDeviceId, setFilterDeviceId] = useState("ALL");
-  const [cwEnabled, setCwEnabled] = useState(false);
-  const [cwAutoSave, setCwAutoSave] = useState(true);
-  const [cwAutoTwoStep, setCwAutoTwoStep] = useState(false);
+  const [devices, setDevices] = useState(() => { const s = readJ(K.dev, null); return Array.isArray(s) && s.length ? s : DEFAULTS; });
+  const [activeId, setActiveId] = useState(() => readJ(K.act, null) || DEFAULTS[0].id);
+  const [newName, setNewName] = useState("");
+  const [newMode, setNewMode] = useState("sim");
+  const [newWs, setNewWs] = useState("ws://192.168.1.52:8080");
+  const [wsMap, setWsMap] = useState({});
+  const [tick, setTick] = useState(0);
+  const [firstMap, setFirstMap] = useState(() => readJ(K.fw, {}));
+  const [firstDraft, setFirstDraft] = useState("");
+  const [tickets, setTickets] = useState(() => readJ(K.tkt, []));
+  const [activeTktId, setActiveTktId] = useState(null);
+  const [tktLabel, setTktLabel] = useState("");
+  const [records, setRecords] = useState(() => readJ(K.rec, []));
+  const [filterId, setFilterId] = useState("ALL");
+
+  const [cwOn, setCwOn] = useState(false);
+  const [cwAuto, setCwAuto] = useState(true);
+  const [cwTwo, setCwTwo] = useState(false);
   const [cwMinNet, setCwMinNet] = useState(1);
-  const [cwMinAdded, setCwMinAdded] = useState(2);
-  const [cwFlagNegative, setCwFlagNegative] = useState(true);
-  const [cwAutoBatchCount, setCwAutoBatchCount] = useState(0);
-  const [cwSoundMode, setCwSoundMode] = useState("beep");
+  const [cwMinAdd, setCwMinAdd] = useState(2);
+  const [cwNeg, setCwNeg] = useState(true);
+  const [cwBatchN, setCwBatchN] = useState(0);
+  const [cwSound, setCwSound] = useState("beep");
   const [cwNote, setCwNote] = useState("Co-worker standing by.");
-  const [flaggedReading, setFlaggedReading] = useState(null);
-  const [appsScriptUrl, setAppsScriptUrl] = useState(() => safeReadJson(STORAGE_KEYS.syncUrl, ""));
-  const [queue, setQueue] = useState(() => safeReadJson(STORAGE_KEYS.queue, []));
-  const [syncStatus, setSyncStatus] = useState("Idle");
-  const [isFlushing, setIsFlushing] = useState(false);
+  const [flagged, setFlagged] = useState(null);
 
-  const lastCapturedSigRef = useRef("");
-  const armedRef = useRef(true);
-  const lastStepKeyRef = useRef("");
-  const lastWarnKeyRef = useRef("");
-  const batchBufferRef = useRef([]);
-  const appsScriptUrlRef = useRef(appsScriptUrl);
-  appsScriptUrlRef.current = appsScriptUrl;
+  const [syncUrl, setSyncUrl] = useState(() => readJ(K.url, ""));
+  const [queue, setQueue] = useState(() => readJ(K.q, []));
+  const [syncMsg, setSyncMsg] = useState("Idle");
+  const [flushing, setFlushing] = useState(false);
 
-  useEffect(() => safeWriteJson(STORAGE_KEYS.devices, devices), [devices]);
-  useEffect(() => safeWriteJson(STORAGE_KEYS.activeDeviceId, activeDeviceId), [activeDeviceId]);
-  useEffect(() => safeWriteJson(STORAGE_KEYS.records, records), [records]);
-  useEffect(() => safeWriteJson(STORAGE_KEYS.openTickets, openTickets), [openTickets]);
-  useEffect(() => safeWriteJson(STORAGE_KEYS.queue, queue), [queue]);
-  useEffect(() => safeWriteJson(STORAGE_KEYS.firstWeights, firstWeightsByDevice), [firstWeightsByDevice]);
-  useEffect(() => safeWriteJson(STORAGE_KEYS.syncUrl, appsScriptUrl), [appsScriptUrl]);
+  const lastSig = useRef("");
+  const armed = useRef(true);
+  const lastStep = useRef("");
+  const lastWarn = useRef("");
+  const buf = useRef([]);
+  const urlRef = useRef(syncUrl);
+  urlRef.current = syncUrl;
 
-  const activeDevice = useMemo(() => devices.find((d) => d.id === activeDeviceId) || devices[0], [devices, activeDeviceId]);
-  useEffect(() => {
-    const timer = setInterval(() => setSimTick((t) => t + 1), 900);
-    return () => clearInterval(timer);
-  }, []);
+  useEffect(() => writeJ(K.dev, devices), [devices]);
+  useEffect(() => writeJ(K.act, activeId), [activeId]);
+  useEffect(() => writeJ(K.rec, records), [records]);
+  useEffect(() => writeJ(K.tkt, tickets), [tickets]);
+  useEffect(() => writeJ(K.q, queue), [queue]);
+  useEffect(() => writeJ(K.fw, firstMap), [firstMap]);
+  useEffect(() => writeJ(K.url, syncUrl), [syncUrl]);
+
+  const dev = useMemo(() => devices.find((d) => d.id === activeId) || devices[0], [devices, activeId]);
+  useEffect(() => { const id = setInterval(() => setTick((n) => n + 1), 900); return () => clearInterval(id); }, []);
 
   useEffect(() => {
-    const wsDevices = devices.filter((d) => d.mode === "ws" && d.wsUrl);
-    if (wsDevices.length === 0) return;
-    const sockets = [];
-    for (const dev of wsDevices) {
+    const wsDevs = devices.filter((d) => d.mode === "ws" && d.wsUrl);
+    if (!wsDevs.length) return;
+    const socks = wsDevs.map((d) => {
       try {
-        setTelemetryByDevice((prev) => ({ ...prev, [dev.id]: { ...(prev[dev.id] || {}), status: "connecting" } }));
-        const ws = new WebSocket(dev.wsUrl);
-        sockets.push(ws);
-        ws.onopen = () => setTelemetryByDevice((prev) => ({ ...prev, [dev.id]: { ...(prev[dev.id] || {}), status: "connected" } }));
-        ws.onmessage = (event) => {
+        setWsMap((p) => ({ ...p, [d.id]: { ...(p[d.id] || {}), status: "connecting" } }));
+        const ws = new WebSocket(d.wsUrl);
+        ws.onopen = () => setWsMap((p) => ({ ...p, [d.id]: { ...(p[d.id] || {}), status: "connected" } }));
+        ws.onmessage = (ev) => {
           try {
-            const payload = JSON.parse(event.data);
-            const w = Number(payload.weight ?? payload.grossWeight ?? payload.gross);
-            if (!Number.isFinite(w)) return;
-            setTelemetryByDevice((prev) => ({ ...prev, [dev.id]: { weight: w, stable: payload.stable !== undefined ? Boolean(payload.stable) : true, raw: typeof event.data === "string" ? event.data : JSON.stringify(payload), status: "connected" } }));
+            const j = JSON.parse(ev.data);
+            const w = Number(j.weight ?? j.grossWeight ?? j.gross);
+            if (Number.isFinite(w)) setWsMap((p) => ({ ...p, [d.id]: { weight: w, stable: j.stable !== undefined ? Boolean(j.stable) : true, raw: String(ev.data), status: "connected" } }));
           } catch {
-            const num = parseFloat(String(event.data).replace(/[^0-9.-]/g, ""));
-            if (Number.isFinite(num)) setTelemetryByDevice((prev) => ({ ...prev, [dev.id]: { weight: num, stable: /ST|OK|S/i.test(String(event.data)), raw: String(event.data), status: "connected" } }));
+            const num = parseFloat(String(ev.data).replace(/[^0-9.-]/g, ""));
+            if (Number.isFinite(num)) setWsMap((p) => ({ ...p, [d.id]: { weight: num, stable: /ST|OK|S/i.test(String(ev.data)), raw: String(ev.data), status: "connected" } }));
           }
         };
-        ws.onerror = () => setTelemetryByDevice((prev) => ({ ...prev, [dev.id]: { ...(prev[dev.id] || {}), status: "error" } }));
-        ws.onclose = () => setTelemetryByDevice((prev) => ({ ...prev, [dev.id]: { ...(prev[dev.id] || {}), status: "disconnected" } }));
+        ws.onerror = () => setWsMap((p) => ({ ...p, [d.id]: { ...(p[d.id] || {}), status: "error" } }));
+        ws.onclose = () => setWsMap((p) => ({ ...p, [d.id]: { ...(p[d.id] || {}), status: "disconnected" } }));
+        return ws;
       } catch {
-        setTelemetryByDevice((prev) => ({ ...prev, [dev.id]: { ...(prev[dev.id] || {}), status: "error" } }));
+        setWsMap((p) => ({ ...p, [d.id]: { ...(p[d.id] || {}), status: "error" } }));
+        return null;
       }
-    }
-    return () => {
-      for (const s of sockets) {
-        try { s.close(); } catch {}
-      }
-    };
+    });
+    return () => socks.forEach((s) => { try { s?.close(); } catch {} });
   }, [devices]);
 
-  const { liveWeight, isStable, rawFrame, connectionLabel } = useMemo(() => {
-    if (!activeDevice) return { liveWeight: null, isStable: false, rawFrame: "", connectionLabel: "None" };
-    if (activeDevice.mode === "manual") {
-      const parsed = activeDevice.manualGross === "" ? null : Number(activeDevice.manualGross);
-      return { liveWeight: parsed !== null && Number.isFinite(parsed) ? parsed : null, isStable: Boolean(activeDevice.manualStable), rawFrame: `MANUAL:${activeDevice.manualGross || 0}`, connectionLabel: "Keypad" };
+  const { liveW, stable, raw, conn } = useMemo(() => {
+    if (!dev) return { liveW: null, stable: false, raw: "", conn: "None" };
+    if (dev.mode === "manual") {
+      const n = dev.manualGross === "" ? null : Number(dev.manualGross);
+      return { liveW: n !== null && Number.isFinite(n) ? n : null, stable: Boolean(dev.manualStable), raw: `MANUAL:${dev.manualGross || 0}`, conn: "Keypad" };
     }
-    if (activeDevice.mode === "ws") {
-      const live = telemetryByDevice[activeDevice.id];
-      return { liveWeight: live?.weight ?? null, isStable: Boolean(live?.stable), rawFrame: live?.raw || "", connectionLabel: live?.status || "ws" };
+    if (dev.mode === "ws") {
+      const x = wsMap[dev.id];
+      return { liveW: x?.weight ?? null, stable: Boolean(x?.stable), raw: x?.raw || "", conn: x?.status || "ws" };
     }
-    const base = Number(activeDevice.simBase) || 0;
-    const jitter = Number(activeDevice.simJitter) || 0;
-    const settlingPhase = simTick % 6 === 0;
-    const delta = settlingPhase ? ((simTick % 3) - 1) * Math.max(jitter * 4, 0.25) : Math.sin(simTick * 1.7) * jitter;
-    const val = Number((base + delta).toFixed(2));
-    return { liveWeight: val, isStable: !settlingPhase, rawFrame: `SIM,ST,${val.toFixed(2)},kg`, connectionLabel: "Simulated" };
-  }, [activeDevice, simTick, telemetryByDevice]);
+    const base = Number(dev.simBase) || 0;
+    const jit = Number(dev.simJitter) || 0;
+    const settle = tick % 6 === 0;
+    const val = Number((base + (settle ? ((tick % 3) - 1) * Math.max(jit * 4, 0.25) : Math.sin(tick * 1.7) * jit)).toFixed(2));
+    return { liveW: val, stable: !settle, raw: `SIM,ST,${val.toFixed(2)},kg`, conn: "Simulated" };
+  }, [dev, tick, wsMap]);
 
-  const currentFirstWeight = useMemo(() => {
-    if (!activeDevice) return null;
-    const val = firstWeightsByDevice[activeDevice.id];
-    return val === undefined || val === null || Number.isNaN(Number(val)) ? null : Number(val);
-  }, [activeDevice, firstWeightsByDevice]);
+  const firstW = useMemo(() => {
+    if (!dev) return null;
+    const v = firstMap[dev.id];
+    return v === undefined || v === null || Number.isNaN(Number(v)) ? null : Number(v);
+  }, [dev, firstMap]);
 
-  useEffect(() => {
-    setFirstWeightDraft(currentFirstWeight === null ? "" : String(currentFirstWeight));
-  }, [currentFirstWeight, activeDevice?.id]);
+  useEffect(() => setFirstDraft(firstW === null ? "" : String(firstW)), [firstW, dev?.id]);
+  const netW = useMemo(() => calcNet(liveW, firstW), [liveW, firstW]);
+  const setFirstW = useCallback((v) => {
+    if (!dev) return;
+    setFirstMap((p) => ({ ...p, [dev.id]: v === null || v === "" || Number.isNaN(Number(v)) ? null : Number(v) }));
+  }, [dev]);
 
-  const netWeight = useMemo(() => computeNet(liveWeight, currentFirstWeight), [liveWeight, currentFirstWeight]);
-
-  const setDeviceFirstWeight = useCallback((val) => {
-    if (!activeDevice) return;
-    setFirstWeightsByDevice((prev) => ({ ...prev, [activeDevice.id]: val === null || val === "" || Number.isNaN(Number(val)) ? null : Number(val) }));
-  }, [activeDevice]);
-
-  const saveRecord = useCallback((partial) => {
-    const gross = partial.grossWeight;
-    const first = partial.firstWeight ?? currentFirstWeight ?? 0;
-    const net = partial.netWeight ?? computeNet(gross, first);
+  const addRec = useCallback((part) => {
+    const gross = part.grossWeight;
+    const first = part.firstWeight ?? firstW ?? 0;
     const entry = {
-      id: makeId("rec"),
-      timestamp: new Date().toISOString(),
-      deviceId: partial.deviceId || activeDevice?.id || "unknown",
-      deviceName: partial.deviceName || activeDevice?.name || "Scale",
-      label: partial.label || "",
-      grossWeight: gross,
-      firstWeight: first,
-      netWeight: net,
-      source: partial.source || "manual",
-      note: partial.note || "",
-      raw: partial.raw || "",
+      id: uid("rec"), timestamp: new Date().toISOString(),
+      deviceId: part.deviceId || dev?.id || "unknown", deviceName: part.deviceName || dev?.name || "Scale",
+      label: part.label || "", grossWeight: gross, firstWeight: first, netWeight: part.netWeight ?? calcNet(gross, first),
+      source: part.source || "manual", note: part.note || "", raw: part.raw || "",
     };
-    setRecords((prev) => [entry, ...prev]);
+    setRecords((p) => [entry, ...p]);
     return entry;
-  }, [activeDevice, currentFirstWeight]);
+  }, [dev, firstW]);
 
-  const activeTicket = useMemo(() => openTickets.find((t) => t.id === activeTicketId) || openTickets[0] || null, [openTickets, activeTicketId]);
+  const actTkt = useMemo(() => tickets.find((t) => t.id === activeTktId) || tickets[0] || null, [tickets, activeTktId]);
 
-  const recordFirstTicket = useCallback(({ grossReading, raw, label }) => {
+  const startTkt = useCallback(({ grossReading, raw: r, label }) => {
     if (grossReading === null || grossReading === undefined || Number.isNaN(Number(grossReading))) return null;
-    const cleanLabel = (label || "").trim() || `TKT-${String(openTickets.length + 1).padStart(3, "0")}`;
-    const ticket = { id: makeId("tkt"), deviceId: activeDevice?.id || "unknown", deviceName: activeDevice?.name || "Scale", label: cleanLabel, firstWeight: Number(Number(grossReading).toFixed(4)), firstTimestamp: new Date().toISOString(), firstRaw: raw || "" };
-    setOpenTickets((prev) => [ticket, ...prev]);
-    setActiveTicketId(ticket.id);
-    return ticket;
-  }, [activeDevice, openTickets.length]);
+    const t = { id: uid("tkt"), deviceId: dev?.id || "unknown", deviceName: dev?.name || "Scale", label: (label || "").trim() || `TKT-${String(tickets.length + 1).padStart(3, "0")}`, firstWeight: Number(Number(grossReading).toFixed(4)), firstTimestamp: new Date().toISOString(), firstRaw: r || "" };
+    setTickets((p) => [t, ...p]); setActiveTktId(t.id);
+    return t;
+  }, [dev, tickets.length]);
 
-  const completeGrossTicket = useCallback(({ ticketId, grossReading, raw, source = "two-step" }) => {
-    const target = openTickets.find((t) => t.id === (ticketId || activeTicket?.id));
+  const finishTkt = useCallback(({ ticketId, grossReading, raw: r, source = "two-step" }) => {
+    const target = tickets.find((t) => t.id === (ticketId || actTkt?.id));
     if (!target || grossReading === null || grossReading === undefined || Number.isNaN(Number(grossReading))) return null;
-    const grossVal = Number(Number(grossReading).toFixed(4));
-    const saved = saveRecord({ deviceId: target.deviceId, deviceName: target.deviceName, label: target.label, grossWeight: grossVal, firstWeight: target.firstWeight, netWeight: computeNet(grossVal, target.firstWeight), source, raw });
-    setOpenTickets((prev) => {
-      const next = prev.filter((t) => t.id !== target.id);
-      setActiveTicketId(next[0]?.id ?? null);
-      return next;
-    });
+    const g = Number(Number(grossReading).toFixed(4));
+    const saved = addRec({ deviceId: target.deviceId, deviceName: target.deviceName, label: target.label, grossWeight: g, firstWeight: target.firstWeight, netWeight: calcNet(g, target.firstWeight), source, raw: r });
+    setTickets((p) => { const nx = p.filter((x) => x.id !== target.id); setActiveTktId(nx[0]?.id ?? null); return nx; });
     return saved;
-  }, [activeTicket, openTickets, saveRecord]);
+  }, [actTkt, tickets, addRec]);
 
-  const enqueueBatch = useCallback((batchRecords, meta = {}) => {
-    if (!Array.isArray(batchRecords) || batchRecords.length === 0) return;
-    setQueue((prev) => [...prev, { batchId: meta.batchId || makeId("batch"), createdAt: new Date().toISOString(), trigger: meta.trigger || "manual", attempts: 0, lastError: meta.error || "", records: batchRecords }]);
+  const pushBatch = useCallback(async (list, trigger = "auto-batch") => {
+    if (!list?.length) return;
+    const batchId = uid("batch");
+    setSyncMsg(`Syncing ${list.length} record(s)...`);
+    try {
+      await sendBatch(urlRef.current, { batchId, sentAt: new Date().toISOString(), records: list });
+      setSyncMsg(`Synced ${batchId} (${list.length} rows).`);
+    } catch (e) {
+      setQueue((p) => [...p, { batchId, createdAt: new Date().toISOString(), trigger, attempts: 0, lastError: e.message || "Sync failed", records: list }]);
+      setSyncMsg(`Queued offline (${e.message || "no connection"}).`);
+    }
   }, []);
 
-  const dispatchBatch = useCallback(async (batchRecords, trigger = "auto-batch") => {
-    if (!batchRecords || batchRecords.length === 0) return;
-    const batchId = makeId("batch");
-    setSyncStatus(`Syncing ${batchRecords.length} record(s)...`);
-    try {
-      await postBatchToAppsScript(appsScriptUrlRef.current, { batchId, sentAt: new Date().toISOString(), records: batchRecords });
-      setSyncStatus(`Synced batch ${batchId} (${batchRecords.length} rows).`);
-    } catch (err) {
-      enqueueBatch(batchRecords, { batchId, trigger, error: err.message || "Sync failed" });
-      setSyncStatus(`Queued batch offline (${err.message || "no connection"}).`);
+  const flushQ = useCallback(async () => {
+    if (flushing || !queue.length) return;
+    setFlushing(true); setSyncMsg("Flushing queue...");
+    const rem = [];
+    for (const b of queue) {
+      try { await sendBatch(urlRef.current, { batchId: b.batchId, sentAt: new Date().toISOString(), records: b.records }); }
+      catch (e) { rem.push({ ...b, attempts: (b.attempts || 0) + 1, lastError: e.message || "Retry failed" }); }
     }
-  }, [enqueueBatch]);
+    setQueue(rem); setFlushing(false);
+    setSyncMsg(rem.length ? `${rem.length} batch(es) still queued.` : "All queued batches synced.");
+  }, [flushing, queue]);
 
-  const flushQueue = useCallback(async () => {
-    if (isFlushing || queue.length === 0) return;
-    setIsFlushing(true);
-    setSyncStatus("Flushing queued batches...");
-    const remaining = [];
-    for (const batch of queue) {
-      try {
-        await postBatchToAppsScript(appsScriptUrlRef.current, { batchId: batch.batchId, sentAt: new Date().toISOString(), records: batch.records });
-      } catch (err) {
-        remaining.push({ ...batch, attempts: (batch.attempts || 0) + 1, lastError: err.message || "Retry failed" });
-      }
-    }
-    setQueue(remaining);
-    setIsFlushing(false);
-    setSyncStatus(remaining.length === 0 ? "All queued batches synced." : `${remaining.length} batch(es) still waiting in queue.`);
-  }, [isFlushing, queue]);
+  useEffect(() => { window.addEventListener("online", flushQ); return () => window.removeEventListener("online", flushQ); }, [flushQ]);
+
+  const okCue = useCallback((phrase, freq = 920) => {
+    if (cwSound === "off") return;
+    if (cwSound === "beep" || cwSound === "both") beep(freq, 130, 1);
+    if (cwSound === "speak" || cwSound === "both") setTimeout(() => speak(phrase), cwSound === "both" ? 160 : 0);
+  }, [cwSound]);
+
+  const warnCue = useCallback((key, freq = 270, pulses = 2) => {
+    if (!cwOn || cwSound === "off" || lastWarn.current === key) return;
+    lastWarn.current = key;
+    beep(freq, 200, pulses);
+  }, [cwOn, cwSound]);
 
   useEffect(() => {
-    const onOnline = () => flushQueue();
-    window.addEventListener("online", onOnline);
-    return () => window.removeEventListener("online", onOnline);
-  }, [flushQueue]);
-
-  const cueSuccess = useCallback((phrase, freq = 920) => {
-    if (cwSoundMode === "off") return;
-    if (cwSoundMode === "beep" || cwSoundMode === "both") playTone({ freq, ms: 130, gainLevel: 0.14, type: "sine", pulses: 1 });
-    if (cwSoundMode === "speak" || cwSoundMode === "both") setTimeout(() => speakText(phrase), cwSoundMode === "both" ? 160 : 0);
-  }, [cwSoundMode]);
-
-  const cueWarning = useCallback((key, freq = 270, pulses = 2) => {
-    if (!cwEnabled || cwSoundMode === "off" || lastWarnKeyRef.current === key) return;
-    lastWarnKeyRef.current = key;
-    playTone({ freq, ms: 200, gainLevel: 0.14, type: "triangle", pulses, gapMs: 110 });
-  }, [cwEnabled, cwSoundMode]);
-    useEffect(() => {
-    if (!cwEnabled) return setCwNote("Co-worker paused.");
-    if (liveWeight === null || liveWeight === undefined) return setCwNote("Waiting for live scale reading...");
-    const nearZero = Math.abs(liveWeight) <= 0.25;
-    if (cwAutoTwoStep) {
-      if (!isStable) return setCwNote(`Two-step watching ${liveWeight} kg (waiting for stability)...`);
-      if (!activeTicket) {
-        if (nearZero) {
-          lastStepKeyRef.current = "";
-          return setCwNote("Two-step ready: place empty tote/vehicle for Step 1.");
-        }
-        const s1Key = `s1-${activeDevice?.id}-${liveWeight}`;
-        if (lastStepKeyRef.current === s1Key) return;
-        lastStepKeyRef.current = s1Key;
-        const created = recordFirstTicket({ grossReading: liveWeight, raw: rawFrame, label: `CW-${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` });
-        if (created) {
-          cueSuccess(`First weight ${liveWeight} kilograms`, 660);
-          setCwNote(`Step 1 saved (${liveWeight} kg) for ${created.label}. Load material now.`);
-        }
+    if (!cwOn) return setCwNote("Co-worker paused.");
+    if (liveW === null || liveW === undefined) return setCwNote("Waiting for live scale reading...");
+    const zero = Math.abs(liveW) <= 0.25;
+    if (cwTwo) {
+      if (!stable) return setCwNote(`Two-step watching ${liveW} kg (settling)...`);
+      if (!actTkt) {
+        if (zero) { lastStep.current = ""; return setCwNote("Two-step ready for Step 1."); }
+        const k1 = `s1-${dev?.id}-${liveW}`;
+        if (lastStep.current === k1) return;
+        lastStep.current = k1;
+        const t = startTkt({ grossReading: liveW, raw, label: `CW-${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` });
+        if (t) { okCue(`First weight ${liveW} kilograms`, 660); setCwNote(`Step 1 saved (${liveW} kg) for ${t.label}.`); }
         return;
       }
-      const added = Number((liveWeight - activeTicket.firstWeight).toFixed(4));
-      if (added < cwMinAdded) return setCwNote(`Ticket ${activeTicket.label} open (First ${activeTicket.firstWeight} kg). Need +${cwMinAdded} kg; delta is ${added} kg.`);
-      const s2Key = `s2-${activeTicket.id}-${liveWeight}`;
-      if (lastStepKeyRef.current === s2Key) return;
-      lastStepKeyRef.current = s2Key;
-      const done = completeGrossTicket({ ticketId: activeTicket.id, grossReading: liveWeight, raw: rawFrame, source: "ai-coworker-two-step" });
+      const add = Number((liveW - actTkt.firstWeight).toFixed(4));
+      if (add < cwMinAdd) return setCwNote(`Open ${actTkt.label} (First ${actTkt.firstWeight} kg). Need +${cwMinAdd} kg (delta ${add}).`);
+      const k2 = `s2-${actTkt.id}-${liveW}`;
+      if (lastStep.current === k2) return;
+      lastStep.current = k2;
+      const done = finishTkt({ ticketId: actTkt.id, grossReading: liveW, raw, source: "ai-coworker-two-step" });
       if (done) {
-        cueSuccess(`Net weight ${done.netWeight} kilograms`, 980);
+        okCue(`Net weight ${done.netWeight} kilograms`, 980);
         setCwNote(`Step 2 saved ${done.label}: Net ${done.netWeight} kg.`);
-        if (cwAutoBatchCount >= 1) {
-          batchBufferRef.current.push(done);
-          if (batchBufferRef.current.length >= cwAutoBatchCount) dispatchBatch(batchBufferRef.current.splice(0, cwAutoBatchCount), "ai-coworker-two-step");
-        }
+        if (cwBatchN >= 1) { buf.current.push(done); if (buf.current.length >= cwBatchN) pushBatch(buf.current.splice(0, cwBatchN), "ai-coworker-two-step"); }
       }
       return;
     }
-    if (nearZero) {
-      armedRef.current = true;
-      lastCapturedSigRef.current = "";
-      lastWarnKeyRef.current = "";
-      return setCwNote("Scale at zero — armed for next load.");
+    if (zero) { armed.current = true; lastSig.current = ""; lastWarn.current = ""; return setCwNote("At zero — armed."); }
+    if (!stable) { setCwNote(`Unstable (${liveW} kg)...`); return warnCue(`u-${Math.round(liveW * 10)}`, 310, 1); }
+    const sig = `${dev?.id}|${liveW}|${firstW ?? 0}|${netW}`;
+    if (!armed.current || lastSig.current === sig) return setCwNote(`Already handled ${liveW} kg.`);
+    if (netW === null || netW < cwMinNet) { setCwNote(`Net ${netW ?? "--"} kg < min ${cwMinNet} kg.`); return warnCue(`m-${netW}`, 260, 2); }
+    if (cwNeg && netW < 0) {
+      lastSig.current = sig; armed.current = false;
+      const reason = `Negative net weight (${netW} kg)`;
+      setFlagged({ deviceId: dev?.id || "unknown", deviceName: dev?.name || "Scale", grossWeight: liveW, firstWeight: firstW ?? 0, netWeight: netW, raw, reason });
+      setCwNote(`Flagged: ${reason}`);
+      return warnCue(`n-${netW}`, 230, 3);
     }
-    if (!isStable) {
-      setCwNote(`Unstable load (${liveWeight} kg) — waiting to settle...`);
-      return cueWarning(`unstable-${Math.round(liveWeight * 10)}`, 310, 1);
-    }
-    const sig = `${activeDevice?.id}|${liveWeight}|${currentFirstWeight ?? 0}|${netWeight}`;
-    if (!armedRef.current || lastCapturedSigRef.current === sig) return setCwNote(`Reading ${liveWeight} kg already handled — zero or move load to re-arm.`);
-    if (netWeight === null || netWeight < cwMinNet) {
-      setCwNote(`Net ${netWeight ?? "--"} kg is below minimum ${cwMinNet} kg.`);
-      return cueWarning(`under-min-${netWeight}`, 260, 2);
-    }
-    if (cwFlagNegative && netWeight < 0) {
-      lastCapturedSigRef.current = sig;
-      armedRef.current = false;
-      const reason = `Negative net weight (${netWeight} kg)`;
-      setFlaggedReading({ deviceId: activeDevice?.id || "unknown", deviceName: activeDevice?.name || "Scale", grossWeight: liveWeight, firstWeight: currentFirstWeight ?? 0, netWeight, raw: rawFrame, reason });
-      setCwNote(`Flagged for review: ${reason}`);
-      return cueWarning(`neg-${netWeight}`, 230, 3);
-    }
-    if (cwAutoSave) {
-      lastCapturedSigRef.current = sig;
-      armedRef.current = false;
-      lastWarnKeyRef.current = "";
-      const saved = saveRecord({ grossWeight: liveWeight, firstWeight: currentFirstWeight ?? 0, netWeight, source: "ai-coworker", raw: rawFrame });
-      cueSuccess(`Captured ${netWeight} kilograms`, 920);
-      if (cwAutoBatchCount >= 1) {
-        batchBufferRef.current.push(saved);
-        setCwNote(`Captured Net ${netWeight} kg (${batchBufferRef.current.length}/${cwAutoBatchCount} in batch).`);
-        if (batchBufferRef.current.length >= cwAutoBatchCount) dispatchBatch(batchBufferRef.current.splice(0, cwAutoBatchCount), "ai-coworker-auto-batch");
-      } else {
-        setCwNote(`Auto-captured Net ${netWeight} kg.`);
-      }
-    } else {
-      setCwNote(`Stable Net ${netWeight} kg ready for manual capture.`);
-    }
-  }, [activeDevice, activeTicket, completeGrossTicket, cueSuccess, cueWarning, currentFirstWeight, cwAutoBatchCount, cwAutoSave, cwAutoTwoStep, cwEnabled, cwFlagNegative, cwMinAdded, cwMinNet, dispatchBatch, isStable, liveWeight, netWeight, rawFrame, recordFirstTicket, saveRecord]);
+    if (cwAuto) {
+      lastSig.current = sig; armed.current = false; lastWarn.current = "";
+      const saved = addRec({ grossWeight: liveW, firstWeight: firstW ?? 0, netWeight: netW, source: "ai-coworker", raw });
+      okCue(`Captured ${netW} kilograms`, 920);
+      if (cwBatchN >= 1) {
+        buf.current.push(saved);
+        setCwNote(`Captured Net ${netW} kg (${buf.current.length}/${cwBatchN} in batch).`);
+        if (buf.current.length >= cwBatchN) pushBatch(buf.current.splice(0, cwBatchN), "ai-coworker-auto-batch");
+      } else setCwNote(`Auto-captured Net ${netW} kg.`);
+    } else setCwNote(`Stable Net ${netW} kg ready.`);
+  }, [cwOn, liveW, stable, cwTwo, actTkt, dev, raw, cwMinAdd, cwMinNet, cwNeg, cwAuto, firstW, netW, startTkt, finishTkt, addRec, pushBatch, okCue, warnCue]);
 
-  function addDevice(e) {
-    e.preventDefault();
-    const dev = { id: makeId("scale"), name: newDeviceName.trim() || `Scale #${devices.length + 1}`, mode: newDeviceMode, wsUrl: newDeviceWs.trim() || "ws://192.168.1.50:8080", manualGross: "0", manualStable: true, simBase: 25, simJitter: 0.03 };
-    setDevices((prev) => [...prev, dev]);
-    setActiveDeviceId(dev.id);
-    setNewDeviceName("");
-  }
+  const patchDev = (patch) => dev && setDevices((p) => p.map((d) => (d.id === dev.id ? { ...d, ...patch } : d)));
+  const shown = useMemo(() => (filterId === "ALL" ? records : records.filter((r) => r.deviceId === filterId)), [records, filterId]);
 
-  function updateActiveDevice(patch) {
-    if (!activeDevice) return;
-    setDevices((prev) => prev.map((d) => (d.id === activeDevice.id ? { ...d, ...patch } : d)));
-  }
-
-  const visibleRecords = useMemo(() => (filterDeviceId === "ALL" ? records : records.filter((r) => r.deviceId === filterDeviceId)), [records, filterDeviceId]);
-
-  function exportCsv() {
-    const headers = ["id", "timestamp", "deviceId", "deviceName", "label", "grossWeight", "firstWeight", "netWeight", "source", "note"];
+  const exportCsv = () => {
+    const h = ["id", "timestamp", "deviceId", "deviceName", "label", "grossWeight", "firstWeight", "netWeight", "source", "note"];
     const esc = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
-    const blob = new Blob([[headers.join(","), ...visibleRecords.map((r) => headers.map((h) => esc(r[h])).join(","))].join("\n")], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `weighments-${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
-  }
+    const blob = new Blob([[h.join(","), ...shown.map((r) => h.map((k) => esc(r[k])).join(","))].join("\n")], { type: "text/csv;charset=utf-8;" });
+    const u = URL.createObjectURL(blob);
+    const a = document.createElement("a"); a.href = u; a.download = `weighments-${new Date().toISOString().slice(0, 10)}.csv`; a.click();
+    URL.revokeObjectURL(u);
+  };
 
   const card = { background: "#fff", border: "1px solid #d1d5db", borderRadius: 12, padding: 14, marginBottom: 12 };
   const btn = { padding: "10px 14px", borderRadius: 8, border: "1px solid #111827", background: "#111827", color: "#fff", fontWeight: 600, fontSize: 14, cursor: "pointer" };
-  const subBtn = { ...btn, background: "#f3f4f6", color: "#111827", border: "1px solid #9ca3af" };
+  const sub = { ...btn, background: "#f3f4f6", color: "#111827", border: "1px solid #9ca3af" };
   const inp = { padding: 8, borderRadius: 8, border: "1px solid #d1d5db" };
 
   return (
@@ -430,57 +322,34 @@ export default function App() {
         <header style={{ ...card, background: "#111827", color: "#fff" }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
             <div>
-              <div style={{ fontSize: 12, opacity: 0.75 }}>{activeDevice?.name} • {connectionLabel}</div>
-              <div style={{ fontSize: 32, fontWeight: 800 }}>{netWeight ?? "--"} <span style={{ fontSize: 16, fontWeight: 500 }}>kg NET</span></div>
-              <div style={{ fontSize: 13, opacity: 0.85 }}>
-                Gross: {liveWeight ?? "--"} kg | First: {currentFirstWeight ?? 0} kg |{" "}
-                <strong style={{ color: isStable ? "#34d399" : "#fbbf24" }}>{isStable ? "STABLE" : "UNSTABLE"}</strong>
-              </div>
+              <div style={{ fontSize: 12, opacity: 0.75 }}>{dev?.name} • {conn}</div>
+              <div style={{ fontSize: 32, fontWeight: 800 }}>{netW ?? "--"} <span style={{ fontSize: 16, fontWeight: 500 }}>kg NET</span></div>
+              <div style={{ fontSize: 13, opacity: 0.85 }}>Gross: {liveW ?? "--"} kg | First: {firstW ?? 0} kg | <strong style={{ color: stable ? "#34d399" : "#fbbf24" }}>{stable ? "STABLE" : "UNSTABLE"}</strong></div>
             </div>
-            <button type="button" style={{ ...btn, background: "#059669", borderColor: "#059669" }} disabled={liveWeight === null || liveWeight === undefined} onClick={() => { saveRecord({ grossWeight: liveWeight, firstWeight: currentFirstWeight ?? 0, netWeight, source: "manual", raw: rawFrame }); cueSuccess(`Saved ${netWeight} kilograms`); }}>
-              Capture
-            </button>
+            <button type="button" style={{ ...btn, background: "#059669", borderColor: "#059669" }} disabled={liveW === null || liveW === undefined} onClick={() => { addRec({ grossWeight: liveW, firstWeight: firstW ?? 0, netWeight: netW, source: "manual", raw }); okCue(`Saved ${netW} kilograms`); }}>Capture</button>
           </div>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 12 }}>
-            {devices.map((dev) => (
-              <button key={dev.id} type="button" onClick={() => { setActiveDeviceId(dev.id); armedRef.current = true; lastCapturedSigRef.current = ""; }} style={{ padding: "6px 10px", borderRadius: 999, border: "1px solid #4b5563", background: dev.id === activeDevice?.id ? "#2563eb" : "#1f2937", color: "#fff", fontSize: 13, fontWeight: dev.id === activeDevice?.id ? 700 : 500, cursor: "pointer" }}>
-                {dev.name} ({dev.mode})
-              </button>
-            ))}
+            {devices.map((d) => <button key={d.id} type="button" onClick={() => { setActiveId(d.id); armed.current = true; lastSig.current = ""; }} style={{ padding: "6px 10px", borderRadius: 999, border: "1px solid #4b5563", background: d.id === dev?.id ? "#2563eb" : "#1f2937", color: "#fff", fontSize: 13, cursor: "pointer" }}>{d.name} ({d.mode})</button>)}
           </div>
         </header>
 
-        {activeDevice && (
+        {dev && (
           <section style={card}>
             <h3 style={{ margin: "0 0 8px", fontSize: 16 }}>Active Scale Device</h3>
             <div style={{ display: "grid", gap: 8 }}>
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                <input type="text" value={activeDevice.name} onChange={(e) => updateActiveDevice({ name: e.target.value })} style={{ ...inp, flex: 1, minWidth: 150 }} />
-                <select value={activeDevice.mode} onChange={(e) => updateActiveDevice({ mode: e.target.value })} style={inp}>
-                  <option value="sim">Simulator</option>
-                  <option value="ws">WebSocket Bridge</option>
-                  <option value="manual">Manual Keypad</option>
-                </select>
+                <input type="text" value={dev.name} onChange={(e) => patchDev({ name: e.target.value })} style={{ ...inp, flex: 1, minWidth: 150 }} />
+                <select value={dev.mode} onChange={(e) => patchDev({ mode: e.target.value })} style={inp}><option value="sim">Simulator</option><option value="ws">WebSocket Bridge</option><option value="manual">Manual Keypad</option></select>
               </div>
-              {activeDevice.mode === "ws" && <input type="text" value={activeDevice.wsUrl} onChange={(e) => updateActiveDevice({ wsUrl: e.target.value })} style={inp} />}
-              {activeDevice.mode === "manual" && (
-                <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                  <input type="number" step="any" value={activeDevice.manualGross} placeholder="Enter gross kg" onChange={(e) => updateActiveDevice({ manualGross: e.target.value })} style={{ ...inp, flex: 1 }} />
-                  <label style={{ fontSize: 13 }}><input type="checkbox" checked={Boolean(activeDevice.manualStable)} onChange={(e) => updateActiveDevice({ manualStable: e.target.checked })} /> Stable</label>
-                </div>
-              )}
-              {activeDevice.mode === "sim" && (
-                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                  <label style={{ fontSize: 13 }}>Sim Base (kg): <input type="number" step="any" value={activeDevice.simBase} onChange={(e) => updateActiveDevice({ simBase: Number(e.target.value) })} style={{ width: 90, padding: 6, borderRadius: 6, border: "1px solid #d1d5db" }} /></label>
-                  <button type="button" style={subBtn} onClick={() => updateActiveDevice({ simBase: 0 })}>Zero (0 kg)</button>
-                </div>
-              )}
+              {dev.mode === "ws" && <input type="text" value={dev.wsUrl} onChange={(e) => patchDev({ wsUrl: e.target.value })} style={inp} />}
+              {dev.mode === "manual" && <div style={{ display: "flex", gap: 8, alignItems: "center" }}><input type="number" step="any" value={dev.manualGross} onChange={(e) => patchDev({ manualGross: e.target.value })} style={{ ...inp, flex: 1 }} /><label style={{ fontSize: 13 }}><input type="checkbox" checked={Boolean(dev.manualStable)} onChange={(e) => patchDev({ manualStable: e.target.checked })} /> Stable</label></div>}
+              {dev.mode === "sim" && <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}><label style={{ fontSize: 13 }}>Sim Base: <input type="number" step="any" value={dev.simBase} onChange={(e) => patchDev({ simBase: Number(e.target.value) })} style={{ width: 90, padding: 6, borderRadius: 6, border: "1px solid #d1d5db" }} /></label><button type="button" style={sub} onClick={() => patchDev({ simBase: 0 })}>Zero (0 kg)</button></div>}
             </div>
-            <form onSubmit={addDevice} style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 12, paddingTop: 10, borderTop: "1px solid #e5e7eb" }}>
-              <input type="text" placeholder="New scale name" value={newDeviceName} onChange={(e) => setNewDeviceName(e.target.value)} style={{ ...inp, flex: 1, minWidth: 120 }} />
-              <select value={newDeviceMode} onChange={(e) => setNewDeviceMode(e.target.value)} style={inp}><option value="sim">Sim</option><option value="ws">WS</option><option value="manual">Manual</option></select>
-              {newDeviceMode === "ws" && <input type="text" value={newDeviceWs} onChange={(e) => setNewDeviceWs(e.target.value)} style={{ ...inp, flex: 1, minWidth: 140 }} />}
-              <button type="submit" style={subBtn}>+ Add Scale</button>
+            <form onSubmit={(e) => { e.preventDefault(); const d = { id: uid("scale"), name: newName.trim() || `Scale #${devices.length + 1}`, mode: newMode, wsUrl: newWs.trim() || "ws://192.168.1.50:8080", manualGross: "0", manualStable: true, simBase: 25, simJitter: 0.03 }; setDevices((p) => [...p, d]); setActiveId(d.id); setNewName(""); }} style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 12, paddingTop: 10, borderTop: "1px solid #e5e7eb" }}>
+              <input type="text" placeholder="New scale name" value={newName} onChange={(e) => setNewName(e.target.value)} style={{ ...inp, flex: 1, minWidth: 120 }} />
+              <select value={newMode} onChange={(e) => setNewMode(e.target.value)} style={inp}><option value="sim">Sim</option><option value="ws">WS</option><option value="manual">Manual</option></select>
+              {newMode === "ws" && <input type="text" value={newWs} onChange={(e) => setNewWs(e.target.value)} style={{ ...inp, flex: 1, minWidth: 140 }} />}
+              <button type="submit" style={sub}>+ Add Scale</button>
             </form>
           </section>
         )}
@@ -488,87 +357,102 @@ export default function App() {
         <section style={card}>
           <h3 style={{ margin: "0 0 8px", fontSize: 16 }}>First / Container Weight (Tare)</h3>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-            <input type="number" step="any" placeholder="Container kg" value={firstWeightDraft} onChange={(e) => { setFirstWeightDraft(e.target.value); if (e.target.value.trim() === "") setDeviceFirstWeight(null); else if (Number.isFinite(Number(e.target.value))) setDeviceFirstWeight(Number(e.target.value)); }} style={{ ...inp, width: 140 }} />
-            <button type="button" style={subBtn} disabled={liveWeight === null || liveWeight === undefined} onClick={() => setDeviceFirstWeight(Number(Number(liveWeight).toFixed(4)))}>Use Current ({liveWeight ?? "--"} kg)</button>
-            <button type="button" style={subBtn} disabled={currentFirstWeight === null} onClick={() => setDeviceFirstWeight(null)}>Clear</button>
+            <input type="number" step="any" placeholder="Container kg" value={firstDraft} onChange={(e) => { setFirstDraft(e.target.value); if (!e.target.value.trim()) setFirstW(null); else if (Number.isFinite(Number(e.target.value))) setFirstW(Number(e.target.value)); }} style={{ ...inp, width: 140 }} />
+            <button type="button" style={sub} disabled={liveW === null || liveW === undefined} onClick={() => setFirstW(Number(Number(liveW).toFixed(4)))}>Use Current ({liveW ?? "--"} kg)</button>
+            <button type="button" style={sub} disabled={firstW === null} onClick={() => setFirstW(null)}>Clear</button>
           </div>
         </section>
 
         <section style={card}>
           <h3 style={{ margin: "0 0 8px", fontSize: 16 }}>Two-Step Weighment (First → Gross)</h3>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
-            <input type="text" placeholder="Truck / Tote ID" value={ticketLabelInput} onChange={(e) => setTicketLabelInput(e.target.value)} style={{ ...inp, flex: 1, minWidth: 130 }} />
-            <button type="button" style={subBtn} disabled={liveWeight === null || liveWeight === undefined} onClick={() => { recordFirstTicket({ grossReading: liveWeight, raw: rawFrame, label: ticketLabelInput }); setTicketLabelInput(""); }}>Step 1: First ({liveWeight ?? "--"} kg)</button>
+            <input type="text" placeholder="Truck / Tote ID" value={tktLabel} onChange={(e) => setTktLabel(e.target.value)} style={{ ...inp, flex: 1, minWidth: 130 }} />
+            <button type="button" style={sub} disabled={liveW === null || liveW === undefined} onClick={() => { startTkt({ grossReading: liveW, raw, label: tktLabel }); setTktLabel(""); }}>Step 1: First ({liveW ?? "--"} kg)</button>
           </div>
-          {activeTicket ? (
+          {actTkt ? (
             <div style={{ background: "#eff6ff", padding: 10, borderRadius: 8, border: "1px solid #bfdbfe" }}>
-              <div style={{ fontSize: 14, fontWeight: 700 }}>Open: {activeTicket.label} • First: {activeTicket.firstWeight} kg</div>
-              <div style={{ fontSize: 13, margin: "4px 0 8px" }}>Preview Net: <strong>{computeNet(liveWeight, activeTicket.firstWeight) ?? "--"} kg</strong></div>
+              <div style={{ fontSize: 14, fontWeight: 700 }}>Open: {actTkt.label} • First: {actTkt.firstWeight} kg</div>
+              <div style={{ fontSize: 13, margin: "4px 0 8px" }}>Preview Net: <strong>{calcNet(liveW, actTkt.firstWeight) ?? "--"} kg</strong></div>
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                <button type="button" style={btn} disabled={liveWeight === null || liveWeight === undefined} onClick={() => completeGrossTicket({ ticketId: activeTicket.id, grossReading: liveWeight, raw: rawFrame })}>Step 2: Save Gross & Net</button>
-                <button type="button" style={subBtn} onClick={() => setOpenTickets((prev) => prev.filter((t) => t.id !== activeTicket.id))}>Cancel</button>
+                <button type="button" style={btn} disabled={liveW === null || liveW === undefined} onClick={() => finishTkt({ ticketId: actTkt.id, grossReading: liveW, raw })}>Step 2: Save Gross & Net</button>
+                <button type="button" style={sub} onClick={() => setTickets((p) => p.filter((x) => x.id !== actTkt.id))}>Cancel</button>
               </div>
             </div>
           ) : <div style={{ fontSize: 13, color: "#4b5563" }}>No open first-weight tickets.</div>}
-          {openTickets.length > 1 && (
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
-              {openTickets.map((t) => <button key={t.id} type="button" style={{ ...subBtn, padding: "6px 10px", fontSize: 12, background: activeTicket?.id === t.id ? "#dbeafe" : "#f3f4f6" }} onClick={() => setActiveTicketId(t.id)}>{t.label} ({t.firstWeight} kg)</button>)}
-            </div>
-          )}
         </section>
 
         <section style={card}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
             <h3 style={{ margin: 0, fontSize: 16 }}>AI Co-Worker</h3>
-            <label style={{ fontSize: 14, fontWeight: 600 }}><input type="checkbox" checked={cwEnabled} onChange={(e) => setCwEnabled(e.target.checked)} /> Enabled</label>
+            <label style={{ fontSize: 14, fontWeight: 600 }}><input type="checkbox" checked={cwOn} onChange={(e) => setCwOn(e.target.checked)} /> Enabled</label>
           </div>
           <div style={{ fontSize: 13, background: "#f9fafb", padding: 8, borderRadius: 8, marginBottom: 10 }}>{cwNote}</div>
-          {flaggedReading && (
+          {flagged && (
             <div style={{ background: "#fef2f2", border: "1px solid #fca5a5", padding: 10, borderRadius: 8, marginBottom: 10 }}>
-              <div style={{ fontWeight: 700, color: "#991b1b", fontSize: 13 }}>Review Flag: {flaggedReading.reason} ({flaggedReading.netWeight} kg)</div>
+              <div style={{ fontWeight: 700, color: "#991b1b", fontSize: 13 }}>Review Flag: {flagged.reason} ({flagged.netWeight} kg)</div>
               <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
-                <button type="button" style={{ ...btn, background: "#b91c1c", borderColor: "#b91c1c" }} onClick={() => { saveRecord({ ...flaggedReading, source: "ai-coworker-approved", note: flaggedReading.reason }); setFlaggedReading(null); }}>Approve & Save</button>
-                <button type="button" style={subBtn} onClick={() => setFlaggedReading(null)}>Dismiss</button>
+                <button type="button" style={{ ...btn, background: "#b91c1c", borderColor: "#b91c1c" }} onClick={() => { addRec({ ...flagged, source: "ai-coworker-approved", note: flagged.reason }); setFlagged(null); }}>Approve & Save</button>
+                <button type="button" style={sub} onClick={() => setFlagged(null)}>Dismiss</button>
               </div>
             </div>
           )}
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, fontSize: 13 }}>
-            <label><input type="checkbox" checked={cwAutoSave} onChange={(e) => setCwAutoSave(e.target.checked)} /> Auto-save stable</label>
-            <label><input type="checkbox" checked={cwAutoTwoStep} onChange={(e) => setCwAutoTwoStep(e.target.checked)} /> Auto Two-Step</label>
-            <label><input type="checkbox" checked={cwFlagNegative} onChange={(e) => setCwFlagNegative(e.target.checked)} /> Flag negative net</label>
-            <label>Sound: <select value={cwSoundMode} onChange={(e) => setCwSoundMode(e.target.value)}><option value="beep">Beep</option><option value="speak">Voice</option><option value="both">Both</option><option value="off">Off</option></select></label>
-            <label>Min Net (kg): <input type="number" step="0.5" value={cwMinNet} onChange={(e) => setCwMinNet(Number(e.target.value) || 0)} style={{ width: 68, padding: 4 }} /></label>
-            <label>Min Added 2-Step: <input type="number" step="0.5" value={cwMinAdded} onChange={(e) => setCwMinAdded(Number(e.target.value) || 0.1)} style={{ width: 68, padding: 4 }} /></label>
-            <label style={{ gridColumn: "1 / -1" }}>Auto-Sync Batch Every N Captures (0 = off): <input type="number" min="0" step="1" value={cwAutoBatchCount} onChange={(e) => setCwAutoBatchCount(Math.max(0, Math.floor(Number(e.target.value) || 0)))} style={{ width: 68, padding: 4 }} /></label>
+            <label><input type="checkbox" checked={cwAuto} onChange={(e) => setCwAuto(e.target.checked)} /> Auto-save stable</label>
+            <label><input type="checkbox" checked={cwTwo} onChange={(e) => setCwTwo(e.target.checked)} /> Auto Two-Step</label>
+            <label><input type="checkbox" checked={cwNeg} onChange={(e) => setCwNeg(e.target.checked)} /> Flag negative net</label>
+            <label>Sound: <select value={cwSound} onChange={(e) => setCwSound(e.target.value)}><option value="beep">Beep</option><option value="speak">Voice</option><option value="both">Both</option><option value="off">Off</option></select></label>
+            <label>Min Net: <input type="number" step="0.5" value={cwMinNet} onChange={(e) => setCwMinNet(Number(e.target.value) || 0)} style={{ width: 68, padding: 4 }} /></label>
+            <label>Min Added 2-Step: <input type="number" step="0.5" value={cwMinAdd} onChange={(e) => setCwMinAdd(Number(e.target.value) || 0.1)} style={{ width: 68, padding: 4 }} /></label>
+            <label style={{ gridColumn: "1 / -1" }}>Auto-Sync Every N: <input type="number" min="0" step="1" value={cwBatchN} onChange={(e) => setCwBatchN(Math.max(0, Math.floor(Number(e.target.value) || 0)))} style={{ width: 68, padding: 4 }} /></label>
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 10 }}>
-            <button type="button" style={subBtn} onClick={() => { armedRef.current = true; lastCapturedSigRef.current = ""; lastWarnKeyRef.current = ""; setCwNote("Co-worker re-armed."); }}>Re-Arm Cycle</button>
-            {cwAutoBatchCount > 0 && <button type="button" style={subBtn} onClick={() => { if (batchBufferRef.current.length) dispatchBatch(batchBufferRef.current.splice(0), "manual-flush"); }}>Flush Buffer ({batchBufferRef.current.length}/{cwAutoBatchCount})</button>}
+            <button type="button" style={sub} onClick={() => { armed.current = true; lastSig.current = ""; lastWarn.current = ""; setCwNote("Co-worker re-armed."); }}>Re-Arm Cycle</button>
+            {cwBatchN > 0 && <button type="button" style={sub} onClick={() => buf.current.length && pushBatch(buf.current.splice(0), "manual-flush")}>Flush Buffer ({buf.current.length}/{cwBatchN})</button>}
           </div>
         </section>
 
         <section style={card}>
           <h3 style={{ margin: "0 0 8px", fontSize: 16 }}>Sheets Sync & Offline Queue ({queue.length})</h3>
-          <input type="text" placeholder="https://script.google.com/macros/s/.../exec" value={appsScriptUrl} onChange={(e) => setAppsScriptUrl(e.target.value)} style={{ ...inp, width: "100%", boxSizing: "border-box", marginBottom: 8 }} />
+          <input type="text" placeholder="https://script.google.com/macros/s/.../exec" value={syncUrl} onChange={(e) => setSyncUrl(e.target.value)} style={{ ...inp, width: "100%", boxSizing: "border-box", marginBottom: 8 }} />
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-            <button type="button" style={btn} disabled={records.length === 0} onClick={() => dispatchBatch(records.slice(0, 25), "send-recent")}>Send Latest ({Math.min(records.length, 25)})</button>
-            <button type="button" style={subBtn} disabled={isFlushing || queue.length === 0} onClick={flushQueue}>{isFlushing ? "Retrying..." : `Retry Queue (${queue.length})`}</button>
-            <span style={{ fontSize: 12, color: "#374151" }}>{syncStatus}</span>
+            <button type="button" style={btn} disabled={!records.length} onClick={() => pushBatch(records.slice(0, 25), "send-recent")}>Send Latest ({Math.min(records.length, 25)})</button>
+            <button type="button" style={sub} disabled={flushing || !queue.length} onClick={flushQ}>{flushing ? "Retrying..." : `Retry Queue (${queue.length})`}</button>
+            <span style={{ fontSize: 12, color: "#374151" }}>{syncMsg}</span>
           </div>
-          {queue.length > 0 && (
-            <div style={{ marginTop: 10, display: "grid", gap: 6 }}>
-              {queue.map((b) => (
-                <div key={b.batchId} style={{ fontSize: 12, background: "#fffbeb", border: "1px solid #fcd34d", padding: 8, borderRadius: 8 }}>
-                  <strong>{b.batchId}</strong> • {b.records.length} rows • {b.lastError || "Pending"}
-                  <button type="button" style={{ ...subBtn, padding: "4px 8px", fontSize: 11, marginLeft: 8 }} onClick={() => setQueue((prev) => prev.filter((item) => item.batchId !== b.batchId))}>Discard</button>
+          {queue.map((b) => (
+            <div key={b.batchId} style={{ fontSize: 12, background: "#fffbeb", border: "1px solid #fcd34d", padding: 8, borderRadius: 8, marginTop: 8 }}>
+              <strong>{b.batchId}</strong> • {b.records.length} rows • {b.lastError || "Pending"}
+              <button type="button" style={{ ...sub, padding: "4px 8px", fontSize: 11, marginLeft: 8 }} onClick={() => setQueue((p) => p.filter((x) => x.batchId !== b.batchId))}>Discard</button>
+            </div>
+          ))}
+        </section>
+
+        <section style={card}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
+            <h3 style={{ margin: 0, fontSize: 16 }}>Saved Records ({shown.length})</h3>
+            <div style={{ display: "flex", gap: 6 }}>
+              <select value={filterId} onChange={(e) => setFilterId(e.target.value)} style={{ padding: 6, borderRadius: 6, border: "1px solid #d1d5db", fontSize: 12 }}>
+                <option value="ALL">All Scales</option>
+                {devices.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+              </select>
+              <button type="button" style={{ ...sub, padding: "6px 10px", fontSize: 12 }} onClick={exportCsv}>Export CSV</button>
+            </div>
+          </div>
+          {!shown.length ? <div style={{ fontSize: 13, color: "#6b7280" }}>No records captured yet.</div> : (
+            <div style={{ display: "grid", gap: 6, maxHeight: 340, overflowY: "auto" }}>
+              {shown.map((r) => (
+                <div key={r.id} style={{ padding: 8, borderRadius: 8, background: "#f9fafb", border: "1px solid #e5e7eb", fontSize: 13, display: "flex", justifyContent: "space-between", gap: 8 }}>
+                  <div>
+                    <strong>{r.netWeight} kg NET</strong> <span style={{ color: "#4b5563" }}>(Gross {r.grossWeight} − First {r.firstWeight})</span>
+                    <div style={{ fontSize: 11, color: "#6b7280" }}>{r.deviceName} {r.label ? `• ${r.label}` : ""} • {r.source} • {new Date(r.timestamp).toLocaleTimeString()}</div>
+                  </div>
+                  <button type="button" style={{ ...sub, padding: "4px 8px", fontSize: 11, height: "fit-content" }} onClick={() => setRecords((p) => p.filter((x) => x.id !== r.id))}>Del</button>
                 </div>
               ))}
             </div>
           )}
         </section>
-
-        <section style={card}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
-            <h3 style={{ margin: 0, fontSize: 16 }}>Saved Records ({visibleRecords.length})</h3>
-            <div sty
-                                    
+      </div>
+    </div>
+  );
+}
