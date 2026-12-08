@@ -14,7 +14,7 @@ const DEFAULT_DEVICES = [
   {
     id: "scale-1",
     name: "Yard Platform #1",
-    mode: "sim", // "sim" | "ws" | "manual"
+    mode: "sim",
     wsUrl: "ws://192.168.1.50:8080",
     manualGross: "",
     manualStable: true,
@@ -48,7 +48,7 @@ function safeWriteJson(key, value) {
   try {
     window.localStorage.setItem(key, JSON.stringify(value));
   } catch {
-    // Ignore storage quota errors
+    // Ignore storage errors
   }
 }
 
@@ -57,7 +57,10 @@ function computeNet(gross, first) {
     return null;
   }
   const g = Number(gross);
-  const f = first === null || first === undefined || Number.isNaN(Number(first)) ? 0 : Number(first);
+  const f =
+    first === null || first === undefined || Number.isNaN(Number(first))
+      ? 0
+      : Number(first);
   return Number((g - f).toFixed(4));
 }
 
@@ -65,7 +68,14 @@ function makeId(prefix = "id") {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
-function playTone({ freq = 880, ms = 140, gainLevel = 0.14, type = "sine", pulses = 1, gapMs = 110 }) {
+function playTone({
+  freq = 880,
+  ms = 140,
+  gainLevel = 0.14,
+  type = "sine",
+  pulses = 1,
+  gapMs = 110,
+}) {
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return;
@@ -89,7 +99,7 @@ function playTone({ freq = 880, ms = 140, gainLevel = 0.14, type = "sine", pulse
       osc.stop(start + ms / 1000 + 0.02);
     }
   } catch {
-    // Ignore audio errors on muted devices
+    // Ignore audio errors
   }
 }
 
@@ -101,7 +111,7 @@ function speakText(text) {
     utter.rate = 1.05;
     window.speechSynthesis.speak(utter);
   } catch {
-    // Ignore TTS errors
+    // Ignore speech synthesis errors
   }
 }
 
@@ -124,9 +134,7 @@ async function postBatchToAppsScript(url, batchPayload) {
       throw new Error(json.error || "Apps Script rejected batch");
     }
   } catch (err) {
-    if (err instanceof SyntaxError) {
-      // Non-JSON 200 response from Apps Script still succeeded
-    } else {
+    if (!(err instanceof SyntaxError)) {
       throw err;
     }
   }
@@ -134,7 +142,6 @@ async function postBatchToAppsScript(url, batchPayload) {
 }
 
 export default function App() {
-  // Devices & active device selection
   const [devices, setDevices] = useState(() => {
     const saved = safeReadJson(STORAGE_KEYS.devices, null);
     return Array.isArray(saved) && saved.length > 0 ? saved : DEFAULT_DEVICES;
@@ -147,28 +154,25 @@ export default function App() {
   const [newDeviceMode, setNewDeviceMode] = useState("sim");
   const [newDeviceWs, setNewDeviceWs] = useState("ws://192.168.1.52:8080");
 
-  // Live telemetry per device
   const [telemetryByDevice, setTelemetryByDevice] = useState({});
   const [simTick, setSimTick] = useState(0);
 
-  // First / container weights keyed by deviceId
   const [firstWeightsByDevice, setFirstWeightsByDevice] = useState(() =>
     safeReadJson(STORAGE_KEYS.firstWeights, {})
   );
   const [firstWeightDraft, setFirstWeightDraft] = useState("");
 
-  // Two-step weighment tickets
   const [openTickets, setOpenTickets] = useState(() =>
     safeReadJson(STORAGE_KEYS.openTickets, [])
   );
   const [activeTicketId, setActiveTicketId] = useState(null);
   const [ticketLabelInput, setTicketLabelInput] = useState("");
 
-  // Saved records
-  const [records, setRecords] = useState(() => safeReadJson(STORAGE_KEYS.records, []));
+  const [records, setRecords] = useState(() =>
+    safeReadJson(STORAGE_KEYS.records, [])
+  );
   const [filterDeviceId, setFilterDeviceId] = useState("ALL");
 
-  // AI Co-Worker settings & review state
   const [cwEnabled, setCwEnabled] = useState(false);
   const [cwAutoSave, setCwAutoSave] = useState(true);
   const [cwAutoTwoStep, setCwAutoTwoStep] = useState(false);
@@ -176,11 +180,10 @@ export default function App() {
   const [cwMinAdded, setCwMinAdded] = useState(2);
   const [cwFlagNegative, setCwFlagNegative] = useState(true);
   const [cwAutoBatchCount, setCwAutoBatchCount] = useState(0);
-  const [cwSoundMode, setCwSoundMode] = useState("beep"); // "off" | "beep" | "speak" | "both"
+  const [cwSoundMode, setCwSoundMode] = useState("beep");
   const [cwNote, setCwNote] = useState("Co-worker standing by.");
   const [flaggedReading, setFlaggedReading] = useState(null);
 
-  // Google Sheets / Apps Script sync & offline retry queue
   const [appsScriptUrl, setAppsScriptUrl] = useState(() =>
     safeReadJson(STORAGE_KEYS.syncUrl, "")
   );
@@ -188,7 +191,6 @@ export default function App() {
   const [syncStatus, setSyncStatus] = useState("Idle");
   const [isFlushing, setIsFlushing] = useState(false);
 
-  // Refs for anti-duplicate triggers & batch buffer
   const lastCapturedSigRef = useRef("");
   const armedRef = useRef(true);
   const lastStepKeyRef = useRef("");
@@ -198,25 +200,35 @@ export default function App() {
   appsScriptUrlRef.current = appsScriptUrl;
 
   useEffect(() => safeWriteJson(STORAGE_KEYS.devices, devices), [devices]);
-  useEffect(() => safeWriteJson(STORAGE_KEYS.activeDeviceId, activeDeviceId), [activeDeviceId]);
+  useEffect(
+    () => safeWriteJson(STORAGE_KEYS.activeDeviceId, activeDeviceId),
+    [activeDeviceId]
+  );
   useEffect(() => safeWriteJson(STORAGE_KEYS.records, records), [records]);
-  useEffect(() => safeWriteJson(STORAGE_KEYS.openTickets, openTickets), [openTickets]);
+  useEffect(
+    () => safeWriteJson(STORAGE_KEYS.openTickets, openTickets),
+    [openTickets]
+  );
   useEffect(() => safeWriteJson(STORAGE_KEYS.queue, queue), [queue]);
-  useEffect(() => safeWriteJson(STORAGE_KEYS.firstWeights, firstWeightsByDevice), [firstWeightsByDevice]);
-  useEffect(() => safeWriteJson(STORAGE_KEYS.syncUrl, appsScriptUrl), [appsScriptUrl]);
+  useEffect(
+    () => safeWriteJson(STORAGE_KEYS.firstWeights, firstWeightsByDevice),
+    [firstWeightsByDevice]
+  );
+  useEffect(
+    () => safeWriteJson(STORAGE_KEYS.syncUrl, appsScriptUrl),
+    [appsScriptUrl]
+  );
 
   const activeDevice = useMemo(
     () => devices.find((d) => d.id === activeDeviceId) || devices[0],
     [devices, activeDeviceId]
   );
 
-  // Simulator interval for simulated scales
   useEffect(() => {
     const timer = setInterval(() => setSimTick((t) => t + 1), 900);
     return () => clearInterval(timer);
   }, []);
 
-  // WebSocket listeners for devices configured in "ws" mode
   useEffect(() => {
     const wsDevices = devices.filter((d) => d.mode === "ws" && d.wsUrl);
     if (wsDevices.length === 0) return;
@@ -241,19 +253,27 @@ export default function App() {
         ws.onmessage = (event) => {
           try {
             const payload = JSON.parse(event.data);
-            const w = Number(payload.weight ?? payload.grossWeight ?? payload.gross);
+            const w = Number(
+              payload.weight ?? payload.grossWeight ?? payload.gross
+            );
             if (!Number.isFinite(w)) return;
             setTelemetryByDevice((prev) => ({
               ...prev,
               [dev.id]: {
                 weight: w,
-                stable: payload.stable !== undefined ? Boolean(payload.stable) : true,
-                raw: typeof event.data === "string" ? event.data : JSON.stringify(payload),
+                stable:
+                  payload.stable !== undefined ? Boolean(payload.stable) : true,
+                raw:
+                  typeof event.data === "string"
+                    ? event.data
+                    : JSON.stringify(payload),
                 status: "connected",
               },
             }));
           } catch {
-            const num = parseFloat(String(event.data).replace(/[^0-9.-]/g, ""));
+            const num = parseFloat(
+              String(event.data).replace(/[^0-9.-]/g, "")
+            );
             if (Number.isFinite(num)) {
               setTelemetryByDevice((prev) => ({
                 ...prev,
@@ -294,19 +314,24 @@ export default function App() {
         try {
           s.close();
         } catch {
-          // Ignore
+          // Ignore close errors
         }
       }
     };
   }, [devices]);
 
-  // Compute live weight & stability for active device
   const { liveWeight, isStable, rawFrame, connectionLabel } = useMemo(() => {
     if (!activeDevice) {
-      return { liveWeight: null, isStable: false, rawFrame: "", connectionLabel: "None" };
+      return {
+        liveWeight: null,
+        isStable: false,
+        rawFrame: "",
+        connectionLabel: "None",
+      };
     }
     if (activeDevice.mode === "manual") {
-      const parsed = activeDevice.manualGross === "" ? null : Number(activeDevice.manualGross);
+      const parsed =
+        activeDevice.manualGross === "" ? null : Number(activeDevice.manualGross);
       return {
         liveWeight: parsed !== null && Number.isFinite(parsed) ? parsed : null,
         isStable: Boolean(activeDevice.manualStable),
@@ -323,7 +348,6 @@ export default function App() {
         connectionLabel: live?.status || "ws",
       };
     }
-    // Simulated scale ("sim")
     const base = Number(activeDevice.simBase) || 0;
     const jitter = Number(activeDevice.simJitter) || 0;
     const settlingPhase = simTick % 6 === 0;
@@ -342,11 +366,15 @@ export default function App() {
   const currentFirstWeight = useMemo(() => {
     if (!activeDevice) return null;
     const val = firstWeightsByDevice[activeDevice.id];
-    return val === undefined || val === null || Number.isNaN(Number(val)) ? null : Number(val);
+    return val === undefined || val === null || Number.isNaN(Number(val))
+      ? null
+      : Number(val);
   }, [activeDevice, firstWeightsByDevice]);
 
   useEffect(() => {
-    setFirstWeightDraft(currentFirstWeight === null ? "" : String(currentFirstWeight));
+    setFirstWeightDraft(
+      currentFirstWeight === null ? "" : String(currentFirstWeight)
+    );
   }, [currentFirstWeight, activeDevice?.id]);
 
   const netWeight = useMemo(
@@ -359,7 +387,10 @@ export default function App() {
       if (!activeDevice) return;
       setFirstWeightsByDevice((prev) => ({
         ...prev,
-        [activeDevice.id]: val === null || val === "" || Number.isNaN(Number(val)) ? null : Number(val),
+        [activeDevice.id]:
+          val === null || val === "" || Number.isNaN(Number(val))
+            ? null
+            : Number(val),
       }));
     },
     [activeDevice]
@@ -389,15 +420,19 @@ export default function App() {
     [activeDevice, currentFirstWeight]
   );
 
-  // Two-step ticket handlers
   const activeTicket = useMemo(
-    () => openTickets.find((t) => t.id === activeTicketId) || openTickets[0] || null,
+    () =>
+      openTickets.find((t) => t.id === activeTicketId) || openTickets[0] || null,
     [openTickets, activeTicketId]
   );
 
   const recordFirstTicket = useCallback(
     ({ grossReading, raw, label }) => {
-      if (grossReading === null || grossReading === undefined || Number.isNaN(Number(grossReading))) {
+      if (
+        grossReading === null ||
+        grossReading === undefined ||
+        Number.isNaN(Number(grossReading))
+      ) {
         return null;
       }
       const cleanLabel =
@@ -421,8 +456,15 @@ export default function App() {
 
   const completeGrossTicket = useCallback(
     ({ ticketId, grossReading, raw, source = "two-step" }) => {
-      const target = openTickets.find((t) => t.id === (ticketId || activeTicket?.id));
-      if (!target || grossReading === null || grossReading === undefined || Number.isNaN(Number(grossReading))) {
+      const target = openTickets.find(
+        (t) => t.id === (ticketId || activeTicket?.id)
+      );
+      if (
+        !target ||
+        grossReading === null ||
+        grossReading === undefined ||
+        Number.isNaN(Number(grossReading))
+      ) {
         return null;
       }
       const grossVal = Number(Number(grossReading).toFixed(4));
@@ -447,7 +489,6 @@ export default function App() {
     [activeTicket, openTickets, saveRecord]
   );
 
-  // Batch enqueue & flush logic
   const enqueueBatch = useCallback((batchRecords, meta = {}) => {
     if (!Array.isArray(batchRecords) || batchRecords.length === 0) return;
     const batch = {
@@ -479,7 +520,9 @@ export default function App() {
           trigger,
           error: err.message || "Sync failed",
         });
-        setSyncStatus(`Queued batch offline (${err.message || "no connection"}).`);
+        setSyncStatus(
+          `Queued batch offline (${err.message || "no connection"}).`
+        );
       }
     },
     [enqueueBatch]
@@ -541,12 +584,18 @@ export default function App() {
       if (!cwEnabled || cwSoundMode === "off") return;
       if (lastWarnKeyRef.current === key) return;
       lastWarnKeyRef.current = key;
-      playTone({ freq, ms: 200, gainLevel: 0.14, type: "triangle", pulses, gapMs: 110 });
+      playTone({
+        freq,
+        ms: 200,
+        gainLevel: 0.14,
+        type: "triangle",
+        pulses,
+        gapMs: 110,
+      });
     },
     [cwEnabled, cwSoundMode]
   );
 
-  // AI Co-Worker automation loop
   useEffect(() => {
     if (!cwEnabled) {
       setCwNote("Co-worker paused.");
@@ -561,7 +610,9 @@ export default function App() {
 
     if (cwAutoTwoStep) {
       if (!isStable) {
-        setCwNote(`Two-step watching ${liveWeight} kg (waiting for stability)...`);
+        setCwNote(
+          `Two-step watching ${liveWeight} kg (waiting for stability)...`
+        );
         return;
       }
       if (!activeTicket) {
@@ -576,11 +627,16 @@ export default function App() {
         const created = recordFirstTicket({
           grossReading: liveWeight,
           raw: rawFrame,
-          label: `CW-${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`,
+          label: `CW-${new Date().toLocaleTimeString([], {
+            hour: "2-digit",
+            minute: "2-digit",
+          })}`,
         });
         if (created) {
           cueSuccess(`First weight ${liveWeight} kilograms`, 660);
-          setCwNote(`Step 1 saved (${liveWeight} kg) for ${created.label}. Load material now.`);
+          setCwNote(
+            `Step 1 saved (${liveWeight} kg) for ${created.label}. Load material now.`
+          );
         }
         return;
       }
@@ -595,4 +651,10 @@ export default function App() {
       const s2Key = `s2-${activeTicket.id}-${liveWeight}`;
       if (lastStepKeyRef.current === s2Key) return;
       lastStepKeyRef.current = s2Key;
-      const done = 
+      const done = completeGrossTicket({
+        ticketId: activeTicket.id,
+        grossReading: liveWeight,
+        raw: rawFrame,
+        source: "ai-coworker-two-step",
+      });
+      if (done) 
