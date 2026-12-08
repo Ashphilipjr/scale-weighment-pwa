@@ -8,11 +8,14 @@ const K = {
   q: "scale_drive_queue_v1",
   fw: "scale_first_weights_v1",
   url: "scale_apps_script_url_v1",
+  dark: "scale_dark_mode_v1",
 };
 
+const BRIDGE_URL = "ws://192.168.1.251:8000";
+
 const DEFAULTS = [
-  { id: "scale-1", name: "Yard Platform #1", mode: "sim", wsUrl: "ws://192.168.1.50:8080", manualGross: "", manualStable: true, simBase: 42.5, simJitter: 0.05 },
-  { id: "scale-2", name: "Bin Scale #2", mode: "manual", wsUrl: "ws://192.168.1.51:8080", manualGross: "18.4", manualStable: true, simBase: 18.4, simJitter: 0.02 },
+  { id: "scale-1", name: "scale", mode: "ws", wsUrl: BRIDGE_URL, manualGross: "", manualStable: true, simBase: 42.5, simJitter: 0.05 },
+  { id: "scale-2", name: "scale #2", mode: "manual", wsUrl: BRIDGE_URL, manualGross: "18.4", manualStable: true, simBase: 18.4, simJitter: 0.02 },
 ];
 
 const readJ = (k, fb) => {
@@ -21,10 +24,15 @@ const readJ = (k, fb) => {
 const writeJ = (k, v) => {
   try { window.localStorage.setItem(k, JSON.stringify(v)); } catch {}
 };
+const numOrNull = (v) => {
+  if (v === null || v === undefined || String(v).trim() === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+};
 const calcNet = (g, f) => {
-  if (g === null || g === undefined || Number.isNaN(Number(g))) return null;
-  const tare = f === null || f === undefined || Number.isNaN(Number(f)) ? 0 : Number(f);
-  return Number((Number(g) - tare).toFixed(4));
+  const gross = numOrNull(g);
+  if (gross === null) return null;
+  return Number((gross - (numOrNull(f) ?? 0)).toFixed(4));
 };
 const uid = (p) => `${p}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
@@ -68,11 +76,12 @@ async function sendBatch(url, payload) {
 }
 
 export default function App() {
+  const [dark, setDark] = useState(() => Boolean(readJ(K.dark, true)));
   const [devices, setDevices] = useState(() => { const s = readJ(K.dev, null); return Array.isArray(s) && s.length ? s : DEFAULTS; });
   const [activeId, setActiveId] = useState(() => readJ(K.act, null) || DEFAULTS[0].id);
   const [newName, setNewName] = useState("");
-  const [newMode, setNewMode] = useState("sim");
-  const [newWs, setNewWs] = useState("ws://192.168.1.52:8080");
+  const [newMode, setNewMode] = useState("ws");
+  const [newWs, setNewWs] = useState(BRIDGE_URL);
   const [wsMap, setWsMap] = useState({});
   const [tick, setTick] = useState(0);
   const [firstMap, setFirstMap] = useState(() => readJ(K.fw, {}));
@@ -107,6 +116,7 @@ export default function App() {
   const urlRef = useRef(syncUrl);
   urlRef.current = syncUrl;
 
+  useEffect(() => writeJ(K.dark, dark), [dark]);
   useEffect(() => writeJ(K.dev, devices), [devices]);
   useEffect(() => writeJ(K.act, activeId), [activeId]);
   useEffect(() => writeJ(K.rec, records), [records]);
@@ -115,7 +125,8 @@ export default function App() {
   useEffect(() => writeJ(K.fw, firstMap), [firstMap]);
   useEffect(() => writeJ(K.url, syncUrl), [syncUrl]);
 
-  const dev = useMemo(() => devices.find((d) => d.id === activeId) || devices[0], [devices, activeId]);
+  const dev = useMemo(() => devices.find((d) => d.id === activeId) || devices[0] || DEFAULTS[0], [devices, activeId]);
+  useEffect(() => { if (dev?.id && dev.id !== activeId) setActiveId(dev.id); }, [dev?.id, activeId]);
   useEffect(() => { const id = setInterval(() => setTick((n) => n + 1), 900); return () => clearInterval(id); }, []);
 
   useEffect(() => {
@@ -129,11 +140,11 @@ export default function App() {
         ws.onmessage = (ev) => {
           try {
             const j = JSON.parse(ev.data);
-            const w = Number(j.weight ?? j.grossWeight ?? j.gross);
-            if (Number.isFinite(w)) setWsMap((p) => ({ ...p, [d.id]: { weight: w, stable: j.stable !== undefined ? Boolean(j.stable) : true, raw: String(ev.data), status: "connected" } }));
+            const w = numOrNull(j.weight ?? j.grossWeight ?? j.gross);
+            if (w !== null) setWsMap((p) => ({ ...p, [d.id]: { weight: w, stable: j.stable !== undefined ? Boolean(j.stable) : true, raw: String(ev.data), status: "connected" } }));
           } catch {
-            const num = parseFloat(String(ev.data).replace(/[^0-9.-]/g, ""));
-            if (Number.isFinite(num)) setWsMap((p) => ({ ...p, [d.id]: { weight: num, stable: /ST|OK|S/i.test(String(ev.data)), raw: String(ev.data), status: "connected" } }));
+            const num = numOrNull(parseFloat(String(ev.data).replace(/[^0-9.-]/g, "")));
+            if (num !== null) setWsMap((p) => ({ ...p, [d.id]: { weight: num, stable: /ST|OK|S/i.test(String(ev.data)), raw: String(ev.data), status: "connected" } }));
           }
         };
         ws.onerror = () => setWsMap((p) => ({ ...p, [d.id]: { ...(p[d.id] || {}), status: "error" } }));
@@ -150,40 +161,31 @@ export default function App() {
   const { liveW, stable, raw, conn } = useMemo(() => {
     if (!dev) return { liveW: null, stable: false, raw: "", conn: "None" };
     if (dev.mode === "manual") {
-      const n = dev.manualGross === "" ? null : Number(dev.manualGross);
-      return { liveW: n !== null && Number.isFinite(n) ? n : null, stable: Boolean(dev.manualStable), raw: `MANUAL:${dev.manualGross || 0}`, conn: "Keypad" };
+      return { liveW: numOrNull(dev.manualGross), stable: Boolean(dev.manualStable), raw: `MANUAL:${dev.manualGross || 0}`, conn: "Keypad" };
     }
     if (dev.mode === "ws") {
       const x = wsMap[dev.id];
-      return { liveW: x?.weight ?? null, stable: Boolean(x?.stable), raw: x?.raw || "", conn: x?.status || "ws" };
+      return { liveW: numOrNull(x?.weight), stable: Boolean(x?.stable), raw: x?.raw || "", conn: x?.status || "ws" };
     }
-    const base = Number(dev.simBase) || 0;
-    const jit = Number(dev.simJitter) || 0;
+    const base = numOrNull(dev.simBase) ?? 0;
+    const jit = numOrNull(dev.simJitter) ?? 0.03;
     const settle = tick % 6 === 0;
     const val = Number((base + (settle ? ((tick % 3) - 1) * Math.max(jit * 4, 0.25) : Math.sin(tick * 1.7) * jit)).toFixed(2));
     return { liveW: val, stable: !settle, raw: `SIM,ST,${val.toFixed(2)},kg`, conn: "Simulated" };
   }, [dev, tick, wsMap]);
 
-  const firstW = useMemo(() => {
-    if (!dev) return null;
-    const v = firstMap[dev.id];
-    return v === undefined || v === null || Number.isNaN(Number(v)) ? null : Number(v);
-  }, [dev, firstMap]);
-
+  const firstW = useMemo(() => (dev ? numOrNull(firstMap[dev.id]) : null), [dev, firstMap]);
   useEffect(() => setFirstDraft(firstW === null ? "" : String(firstW)), [firstW, dev?.id]);
   const netW = useMemo(() => calcNet(liveW, firstW), [liveW, firstW]);
-  const setFirstW = useCallback((v) => {
-    if (!dev) return;
-    setFirstMap((p) => ({ ...p, [dev.id]: v === null || v === "" || Number.isNaN(Number(v)) ? null : Number(v) }));
-  }, [dev]);
+  const setFirstW = useCallback((v) => { if (dev) setFirstMap((p) => ({ ...p, [dev.id]: numOrNull(v) })); }, [dev]);
 
   const addRec = useCallback((part) => {
-    const gross = part.grossWeight;
-    const first = part.firstWeight ?? firstW ?? 0;
+    const gross = numOrNull(part.grossWeight);
+    const first = numOrNull(part.firstWeight) ?? firstW ?? 0;
     const entry = {
       id: uid("rec"), timestamp: new Date().toISOString(),
-      deviceId: part.deviceId || dev?.id || "unknown", deviceName: part.deviceName || dev?.name || "Scale",
-      label: part.label || "", grossWeight: gross, firstWeight: first, netWeight: part.netWeight ?? calcNet(gross, first),
+      deviceId: part.deviceId || dev?.id || "unknown", deviceName: part.deviceName || dev?.name || "scale",
+      label: part.label || "", grossWeight: gross, firstWeight: first, netWeight: numOrNull(part.netWeight) ?? calcNet(gross, first),
       source: part.source || "manual", note: part.note || "", raw: part.raw || "",
     };
     setRecords((p) => [entry, ...p]);
@@ -193,17 +195,19 @@ export default function App() {
   const actTkt = useMemo(() => tickets.find((t) => t.id === activeTktId) || tickets[0] || null, [tickets, activeTktId]);
 
   const startTkt = useCallback(({ grossReading, raw: r, label }) => {
-    if (grossReading === null || grossReading === undefined || Number.isNaN(Number(grossReading))) return null;
-    const t = { id: uid("tkt"), deviceId: dev?.id || "unknown", deviceName: dev?.name || "Scale", label: (label || "").trim() || `TKT-${String(tickets.length + 1).padStart(3, "0")}`, firstWeight: Number(Number(grossReading).toFixed(4)), firstTimestamp: new Date().toISOString(), firstRaw: r || "" };
+    const g = numOrNull(grossReading);
+    if (g === null) return null;
+    const t = { id: uid("tkt"), deviceId: dev?.id || "unknown", deviceName: dev?.name || "scale", label: (label || "").trim() || `TKT-${String(tickets.length + 1).padStart(3, "0")}`, firstWeight: Number(g.toFixed(4)), firstTimestamp: new Date().toISOString(), firstRaw: r || "" };
     setTickets((p) => [t, ...p]); setActiveTktId(t.id);
     return t;
   }, [dev, tickets.length]);
 
   const finishTkt = useCallback(({ ticketId, grossReading, raw: r, source = "two-step" }) => {
     const target = tickets.find((t) => t.id === (ticketId || actTkt?.id));
-    if (!target || grossReading === null || grossReading === undefined || Number.isNaN(Number(grossReading))) return null;
-    const g = Number(Number(grossReading).toFixed(4));
-    const saved = addRec({ deviceId: target.deviceId, deviceName: target.deviceName, label: target.label, grossWeight: g, firstWeight: target.firstWeight, netWeight: calcNet(g, target.firstWeight), source, raw: r });
+    const g = numOrNull(grossReading);
+    if (!target || g === null) return null;
+    const grossVal = Number(g.toFixed(4));
+    const saved = addRec({ deviceId: target.deviceId, deviceName: target.deviceName, label: target.label, grossWeight: grossVal, firstWeight: target.firstWeight, netWeight: calcNet(grossVal, target.firstWeight), source, raw: r });
     setTickets((p) => { const nx = p.filter((x) => x.id !== target.id); setActiveTktId(nx[0]?.id ?? null); return nx; });
     return saved;
   }, [actTkt, tickets, addRec]);
@@ -249,7 +253,7 @@ export default function App() {
 
   useEffect(() => {
     if (!cwOn) return setCwNote("Co-worker paused.");
-    if (liveW === null || liveW === undefined) return setCwNote("Waiting for live scale reading...");
+    if (liveW === null) return setCwNote("Waiting for live scale reading...");
     const zero = Math.abs(liveW) <= 0.25;
     if (cwTwo) {
       if (!stable) return setCwNote(`Two-step watching ${liveW} kg (settling)...`);
@@ -283,7 +287,7 @@ export default function App() {
     if (cwNeg && netW < 0) {
       lastSig.current = sig; armed.current = false;
       const reason = `Negative net weight (${netW} kg)`;
-      setFlagged({ deviceId: dev?.id || "unknown", deviceName: dev?.name || "Scale", grossWeight: liveW, firstWeight: firstW ?? 0, netWeight: netW, raw, reason });
+      setFlagged({ deviceId: dev?.id || "unknown", deviceName: dev?.name || "scale", grossWeight: liveW, firstWeight: firstW ?? 0, netWeight: netW, raw, reason });
       setCwNote(`Flagged: ${reason}`);
       return warnCue(`n-${netW}`, 230, 3);
     }
@@ -311,148 +315,41 @@ export default function App() {
     URL.revokeObjectURL(u);
   };
 
-  const card = { background: "#fff", border: "1px solid #d1d5db", borderRadius: 12, padding: 14, marginBottom: 12 };
-  const btn = { padding: "10px 14px", borderRadius: 8, border: "1px solid #111827", background: "#111827", color: "#fff", fontWeight: 600, fontSize: 14, cursor: "pointer" };
-  const sub = { ...btn, background: "#f3f4f6", color: "#111827", border: "1px solid #9ca3af" };
-  const inp = { padding: 8, borderRadius: 8, border: "1px solid #d1d5db" };
+  const t = dark
+    ? { pageBg: "#0b0f17", cardBg: "#131a26", heroBg: "#0f172a", border: "#263248", text: "#f1f5f9", muted: "#94a3b8", inputBg: "#0b0f17", btnBg: "#2563eb", btnBorder: "#3b82f6", btnText: "#fff", subBg: "#1e293b", subBorder: "#334155", subText: "#e2e8f0", softBox: "#192232", rowBg: "#101722" }
+    : { pageBg: "#f3f4f6", cardBg: "#ffffff", heroBg: "#111827", border: "#d1d5db", text: "#111827", muted: "#4b5563", inputBg: "#ffffff", btnBg: "#111827", btnBorder: "#111827", btnText: "#fff", subBg: "#f3f4f6", subBorder: "#9ca3af", subText: "#111827", softBox: "#f9fafb", rowBg: "#f9fafb" };
+
+  const card = { background: t.cardBg, border: `1px solid ${t.border}`, borderRadius: 12, padding: 14, marginBottom: 12 };
+  const btn = { padding: "10px 14px", borderRadius: 8, border: `1px solid ${t.btnBorder}`, background: t.btnBg, color: t.btnText, fontWeight: 600, fontSize: 14, cursor: "pointer" };
+  const sub = { ...btn, background: t.subBg, color: t.subText, border: `1px solid ${t.subBorder}` };
+  const inp = { padding: 8, borderRadius: 8, border: `1px solid ${t.border}`, background: t.inputBg, color: t.text };
 
   return (
-    <div style={{ fontFamily: "system-ui, sans-serif", background: "#f3f4f6", minHeight: "100vh", padding: 12, color: "#111827" }}>
+    <div style={{ fontFamily: "system-ui, sans-serif", background: t.pageBg, minHeight: "100vh", padding: 12, color: t.text }}>
       <div style={{ maxWidth: 680, margin: "0 auto" }}>
-        <header style={{ ...card, background: "#111827", color: "#fff" }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+        <header style={{ ...card, background: t.heroBg, color: "#fff" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
             <div>
-              <div style={{ fontSize: 12, opacity: 0.75 }}>{dev?.name} • {conn}</div>
+              <div style={{ fontSize: 12, opacity: 0.78 }}>{dev?.name} • {conn}</div>
               <div style={{ fontSize: 32, fontWeight: 800 }}>{netW ?? "--"} <span style={{ fontSize: 16, fontWeight: 500 }}>kg NET</span></div>
-              <div style={{ fontSize: 13, opacity: 0.85 }}>Gross: {liveW ?? "--"} kg | First: {firstW ?? 0} kg | <strong style={{ color: stable ? "#34d399" : "#fbbf24" }}>{stable ? "STABLE" : "UNSTABLE"}</strong></div>
-            </div>
-            <button type="button" style={{ ...btn, background: "#059669", borderColor: "#059669" }} disabled={liveW === null || liveW === undefined} onClick={() => { addRec({ grossWeight: liveW, firstWeight: firstW ?? 0, netWeight: netW, source: "manual", raw }); okCue(`Saved ${netW} kilograms`); }}>Capture</button>
-          </div>
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 12 }}>
-            {devices.map((d) => <button key={d.id} type="button" onClick={() => { setActiveId(d.id); armed.current = true; lastSig.current = ""; }} style={{ padding: "6px 10px", borderRadius: 999, border: "1px solid #4b5563", background: d.id === dev?.id ? "#2563eb" : "#1f2937", color: "#fff", fontSize: 13, cursor: "pointer" }}>{d.name} ({d.mode})</button>)}
-          </div>
-        </header>
-
-        {dev && (
-          <section style={card}>
-            <h3 style={{ margin: "0 0 8px", fontSize: 16 }}>Active Scale Device</h3>
-            <div style={{ display: "grid", gap: 8 }}>
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                <input type="text" value={dev.name} onChange={(e) => patchDev({ name: e.target.value })} style={{ ...inp, flex: 1, minWidth: 150 }} />
-                <select value={dev.mode} onChange={(e) => patchDev({ mode: e.target.value })} style={inp}><option value="sim">Simulator</option><option value="ws">WebSocket Bridge</option><option value="manual">Manual Keypad</option></select>
-              </div>
-              {dev.mode === "ws" && <input type="text" value={dev.wsUrl} onChange={(e) => patchDev({ wsUrl: e.target.value })} style={inp} />}
-              {dev.mode === "manual" && <div style={{ display: "flex", gap: 8, alignItems: "center" }}><input type="number" step="any" value={dev.manualGross} onChange={(e) => patchDev({ manualGross: e.target.value })} style={{ ...inp, flex: 1 }} /><label style={{ fontSize: 13 }}><input type="checkbox" checked={Boolean(dev.manualStable)} onChange={(e) => patchDev({ manualStable: e.target.checked })} /> Stable</label></div>}
-              {dev.mode === "sim" && <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}><label style={{ fontSize: 13 }}>Sim Base: <input type="number" step="any" value={dev.simBase} onChange={(e) => patchDev({ simBase: Number(e.target.value) })} style={{ width: 90, padding: 6, borderRadius: 6, border: "1px solid #d1d5db" }} /></label><button type="button" style={sub} onClick={() => patchDev({ simBase: 0 })}>Zero (0 kg)</button></div>}
-            </div>
-            <form onSubmit={(e) => { e.preventDefault(); const d = { id: uid("scale"), name: newName.trim() || `Scale #${devices.length + 1}`, mode: newMode, wsUrl: newWs.trim() || "ws://192.168.1.50:8080", manualGross: "0", manualStable: true, simBase: 25, simJitter: 0.03 }; setDevices((p) => [...p, d]); setActiveId(d.id); setNewName(""); }} style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 12, paddingTop: 10, borderTop: "1px solid #e5e7eb" }}>
-              <input type="text" placeholder="New scale name" value={newName} onChange={(e) => setNewName(e.target.value)} style={{ ...inp, flex: 1, minWidth: 120 }} />
-              <select value={newMode} onChange={(e) => setNewMode(e.target.value)} style={inp}><option value="sim">Sim</option><option value="ws">WS</option><option value="manual">Manual</option></select>
-              {newMode === "ws" && <input type="text" value={newWs} onChange={(e) => setNewWs(e.target.value)} style={{ ...inp, flex: 1, minWidth: 140 }} />}
-              <button type="submit" style={sub}>+ Add Scale</button>
-            </form>
-          </section>
-        )}
-
-        <section style={card}>
-          <h3 style={{ margin: "0 0 8px", fontSize: 16 }}>First / Container Weight (Tare)</h3>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-            <input type="number" step="any" placeholder="Container kg" value={firstDraft} onChange={(e) => { setFirstDraft(e.target.value); if (!e.target.value.trim()) setFirstW(null); else if (Number.isFinite(Number(e.target.value))) setFirstW(Number(e.target.value)); }} style={{ ...inp, width: 140 }} />
-            <button type="button" style={sub} disabled={liveW === null || liveW === undefined} onClick={() => setFirstW(Number(Number(liveW).toFixed(4)))}>Use Current ({liveW ?? "--"} kg)</button>
-            <button type="button" style={sub} disabled={firstW === null} onClick={() => setFirstW(null)}>Clear</button>
-          </div>
-        </section>
-
-        <section style={card}>
-          <h3 style={{ margin: "0 0 8px", fontSize: 16 }}>Two-Step Weighment (First → Gross)</h3>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
-            <input type="text" placeholder="Truck / Tote ID" value={tktLabel} onChange={(e) => setTktLabel(e.target.value)} style={{ ...inp, flex: 1, minWidth: 130 }} />
-            <button type="button" style={sub} disabled={liveW === null || liveW === undefined} onClick={() => { startTkt({ grossReading: liveW, raw, label: tktLabel }); setTktLabel(""); }}>Step 1: First ({liveW ?? "--"} kg)</button>
-          </div>
-          {actTkt ? (
-            <div style={{ background: "#eff6ff", padding: 10, borderRadius: 8, border: "1px solid #bfdbfe" }}>
-              <div style={{ fontSize: 14, fontWeight: 700 }}>Open: {actTkt.label} • First: {actTkt.firstWeight} kg</div>
-              <div style={{ fontSize: 13, margin: "4px 0 8px" }}>Preview Net: <strong>{calcNet(liveW, actTkt.firstWeight) ?? "--"} kg</strong></div>
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                <button type="button" style={btn} disabled={liveW === null || liveW === undefined} onClick={() => finishTkt({ ticketId: actTkt.id, grossReading: liveW, raw })}>Step 2: Save Gross & Net</button>
-                <button type="button" style={sub} onClick={() => setTickets((p) => p.filter((x) => x.id !== actTkt.id))}>Cancel</button>
+              <div style={{ fontSize: 13, opacity: 0.88 }}>
+                Gross: {liveW ?? "--"} kg | First: {firstW ?? 0} kg | <strong style={{ color: stable ? "#34d399" : "#fbbf24" }}>{stable ? "STABLE" : "UNSTABLE"}</strong>
               </div>
             </div>
-          ) : <div style={{ fontSize: 13, color: "#4b5563" }}>No open first-weight tickets.</div>}
-        </section>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              <button type="button" onClick={() => setDark((d) => !d)} style={{ padding: "8px 10px", borderRadius: 8, border: "1px solid #475569", background: "#1e293b", color: "#f8fafc", fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
+                {dark ? "Light Mode" : "Dark Mode"}
+              </button>
+              <button type="button" style={{ ...btn, background: "#059669", borderColor: "#059669" }} disabled={liveW === null} onClick={() => { addRec({ grossWeight: liveW, firstWeight: firstW ?? 0, netWeight: netW, source: "manual", raw }); okCue(`Saved ${netW} kilograms`); }}>
+                Capture
+              </button>
+            </div>
+          </div>
 
-        <section style={card}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-            <h3 style={{ margin: 0, fontSize: 16 }}>AI Co-Worker</h3>
-            <label style={{ fontSize: 14, fontWeight: 600 }}><input type="checkbox" checked={cwOn} onChange={(e) => setCwOn(e.target.checked)} /> Enabled</label>
-          </div>
-          <div style={{ fontSize: 13, background: "#f9fafb", padding: 8, borderRadius: 8, marginBottom: 10 }}>{cwNote}</div>
-          {flagged && (
-            <div style={{ background: "#fef2f2", border: "1px solid #fca5a5", padding: 10, borderRadius: 8, marginBottom: 10 }}>
-              <div style={{ fontWeight: 700, color: "#991b1b", fontSize: 13 }}>Review Flag: {flagged.reason} ({flagged.netWeight} kg)</div>
-              <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
-                <button type="button" style={{ ...btn, background: "#b91c1c", borderColor: "#b91c1c" }} onClick={() => { addRec({ ...flagged, source: "ai-coworker-approved", note: flagged.reason }); setFlagged(null); }}>Approve & Save</button>
-                <button type="button" style={sub} onClick={() => setFlagged(null)}>Dismiss</button>
-              </div>
-            </div>
-          )}
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, fontSize: 13 }}>
-            <label><input type="checkbox" checked={cwAuto} onChange={(e) => setCwAuto(e.target.checked)} /> Auto-save stable</label>
-            <label><input type="checkbox" checked={cwTwo} onChange={(e) => setCwTwo(e.target.checked)} /> Auto Two-Step</label>
-            <label><input type="checkbox" checked={cwNeg} onChange={(e) => setCwNeg(e.target.checked)} /> Flag negative net</label>
-            <label>Sound: <select value={cwSound} onChange={(e) => setCwSound(e.target.value)}><option value="beep">Beep</option><option value="speak">Voice</option><option value="both">Both</option><option value="off">Off</option></select></label>
-            <label>Min Net: <input type="number" step="0.5" value={cwMinNet} onChange={(e) => setCwMinNet(Number(e.target.value) || 0)} style={{ width: 68, padding: 4 }} /></label>
-            <label>Min Added 2-Step: <input type="number" step="0.5" value={cwMinAdd} onChange={(e) => setCwMinAdd(Number(e.target.value) || 0.1)} style={{ width: 68, padding: 4 }} /></label>
-            <label style={{ gridColumn: "1 / -1" }}>Auto-Sync Every N: <input type="number" min="0" step="1" value={cwBatchN} onChange={(e) => setCwBatchN(Math.max(0, Math.floor(Number(e.target.value) || 0)))} style={{ width: 68, padding: 4 }} /></label>
-          </div>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 10 }}>
-            <button type="button" style={sub} onClick={() => { armed.current = true; lastSig.current = ""; lastWarn.current = ""; setCwNote("Co-worker re-armed."); }}>Re-Arm Cycle</button>
-            {cwBatchN > 0 && <button type="button" style={sub} onClick={() => buf.current.length && pushBatch(buf.current.splice(0), "manual-flush")}>Flush Buffer ({buf.current.length}/{cwBatchN})</button>}
-          </div>
-        </section>
-
-        <section style={card}>
-          <h3 style={{ margin: "0 0 8px", fontSize: 16 }}>Sheets Sync & Offline Queue ({queue.length})</h3>
-          <input type="text" placeholder="https://script.google.com/macros/s/.../exec" value={syncUrl} onChange={(e) => setSyncUrl(e.target.value)} style={{ ...inp, width: "100%", boxSizing: "border-box", marginBottom: 8 }} />
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-            <button type="button" style={btn} disabled={!records.length} onClick={() => pushBatch(records.slice(0, 25), "send-recent")}>Send Latest ({Math.min(records.length, 25)})</button>
-            <button type="button" style={sub} disabled={flushing || !queue.length} onClick={flushQ}>{flushing ? "Retrying..." : `Retry Queue (${queue.length})`}</button>
-            <span style={{ fontSize: 12, color: "#374151" }}>{syncMsg}</span>
-          </div>
-          {queue.map((b) => (
-            <div key={b.batchId} style={{ fontSize: 12, background: "#fffbeb", border: "1px solid #fcd34d", padding: 8, borderRadius: 8, marginTop: 8 }}>
-              <strong>{b.batchId}</strong> • {b.records.length} rows • {b.lastError || "Pending"}
-              <button type="button" style={{ ...sub, padding: "4px 8px", fontSize: 11, marginLeft: 8 }} onClick={() => setQueue((p) => p.filter((x) => x.batchId !== b.batchId))}>Discard</button>
-            </div>
-          ))}
-        </section>
-
-        <section style={card}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
-            <h3 style={{ margin: 0, fontSize: 16 }}>Saved Records ({shown.length})</h3>
-            <div style={{ display: "flex", gap: 6 }}>
-              <select value={filterId} onChange={(e) => setFilterId(e.target.value)} style={{ padding: 6, borderRadius: 6, border: "1px solid #d1d5db", fontSize: 12 }}>
-                <option value="ALL">All Scales</option>
-                {devices.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
-              </select>
-              <button type="button" style={{ ...sub, padding: "6px 10px", fontSize: 12 }} onClick={exportCsv}>Export CSV</button>
-            </div>
-          </div>
-          {!shown.length ? <div style={{ fontSize: 13, color: "#6b7280" }}>No records captured yet.</div> : (
-            <div style={{ display: "grid", gap: 6, maxHeight: 340, overflowY: "auto" }}>
-              {shown.map((r) => (
-                <div key={r.id} style={{ padding: 8, borderRadius: 8, background: "#f9fafb", border: "1px solid #e5e7eb", fontSize: 13, display: "flex", justifyContent: "space-between", gap: 8 }}>
-                  <div>
-                    <strong>{r.netWeight} kg NET</strong> <span style={{ color: "#4b5563" }}>(Gross {r.grossWeight} − First {r.firstWeight})</span>
-                    <div style={{ fontSize: 11, color: "#6b7280" }}>{r.deviceName} {r.label ? `• ${r.label}` : ""} • {r.source} • {new Date(r.timestamp).toLocaleTimeString()}</div>
-                  </div>
-                  <button type="button" style={{ ...sub, padding: "4px 8px", fontSize: 11, height: "fit-content" }} onClick={() => setRecords((p) => p.filter((x) => x.id !== r.id))}>Del</button>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
-      </div>
-    </div>
-  );
-}
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 12, alignItems: "center" }}>
+            <select aria-label="Client selector" value={dev?.id || ""} onChange={(e) => { setActiveId(e.target.value); armed.current = true; lastSig.current = ""; }} style={{ padding: "8px 10px", borderRadius: 8, border: "1px solid #475569", background: "#1e293b", color: "#fff", fontSize: 13, fontWeight: 600 }}>
+              {devices.map((d, i) => <option key={d.id} value={d.id}>#{i + 1}: {d.name} ({d.mode})</option>)}
+            </select>
+            {devices.map((d, i) => (
+              <button key={d.id} type="button" onClick={() => { setActiveId(d.id); armed.current = true; lastSig.current = ""; }} style={{ padding: "6px 10px", borderRadius: 999, border: "1px solid #4b5563", background: d.id === dev?.id ? "#2563eb" : "#1e293b", color: "#fff", fontSize: 12, cursor: "pointer" }}>
+    
